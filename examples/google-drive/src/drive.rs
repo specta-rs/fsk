@@ -12,6 +12,8 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
+    time::Duration,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -23,6 +25,9 @@ const SHORTCUT: &str = "application/vnd.google-apps.shortcut";
 const MAX_BUFFERED_FILE_SIZE: u64 = 256 * 1024 * 1024;
 // A continuously changing remote must not keep a read or write retrying forever.
 const MAX_DOWNLOAD_RETRIES: usize = 3;
+// Retry transport errors, 5xx and 429 on idempotent reads. A persistent failure
+// must not hang a mount, so cap the attempts as well.
+const MAX_REQUEST_RETRIES: usize = 3;
 // Folder shortcuts and multi-parent folders turn the Drive listing into a DAG
 // whose aliases can multiply exponentially. Bound both the depth of a single
 // alias path and the total number of aliases one walk may create; realistic
@@ -449,14 +454,41 @@ impl GoogleDrive {
         self.client.get(url).bearer_auth(&self.token)
     }
 
+    fn get_json<T, Q>(&self, url: &str, query: &Q) -> io::Result<T>
+    where
+        T: serde::de::DeserializeOwned,
+        Q: serde::Serialize + ?Sized,
+    {
+        let mut last_error = io::Error::other("Google Drive request failed");
+        for attempt in 0..=MAX_REQUEST_RETRIES {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(250u64 << (attempt - 1)));
+            }
+            let response = match self.request(url).query(query).send() {
+                Ok(response) => response,
+                Err(error) => {
+                    last_error = io::Error::other(error);
+                    continue;
+                }
+            };
+            let status = response.status();
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                last_error = io::Error::other(format!("Google Drive returned HTTP {status}"));
+                continue;
+            }
+            return response
+                .error_for_status()
+                .and_then(reqwest::blocking::Response::json::<T>)
+                .map_err(io::Error::other);
+        }
+        Err(last_error)
+    }
+
     fn load_quota(&mut self) -> io::Result<()> {
-        let about: About = self
-            .request(&format!("{}/about", self.api_url))
-            .query(&[("fields", "storageQuota(limit,usage)")])
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .and_then(reqwest::blocking::Response::json)
-            .map_err(io::Error::other)?;
+        let about: About = self.get_json(
+            &format!("{}/about", self.api_url),
+            &[("fields", "storageQuota(limit,usage)")],
+        )?;
         let used = about.storage_quota.usage.parse::<u64>().unwrap_or(0);
         if let Some(limit) = about
             .storage_quota
@@ -470,13 +502,8 @@ impl GoogleDrive {
     }
 
     fn resolve_root_id(&self) -> io::Result<String> {
-        let root: RootFile = self
-            .request(&format!("{}/files/root", self.api_url))
-            .query(&[("fields", "id")])
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .and_then(reqwest::blocking::Response::json)
-            .map_err(io::Error::other)?;
+        let root: RootFile =
+            self.get_json(&format!("{}/files/root", self.api_url), &[("fields", "id")])?;
         Ok(root.id)
     }
 
@@ -503,18 +530,14 @@ impl GoogleDrive {
     }
 
     fn get_file(&self, id: &str) -> io::Result<DriveFile> {
-        self.request(&format!("{}/files/{id}", self.api_url))
-            .query(&[
-                (
-                    "fields",
-                    "id,name,mimeType,parents,size,version,capabilities(canModifyContent,canDownload),shortcutDetails(targetId)",
-                ),
-                ("supportsAllDrives", "true"),
-            ])
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .and_then(reqwest::blocking::Response::json)
-            .map_err(io::Error::other)
+        let params = [
+            (
+                "fields",
+                "id,name,mimeType,parents,size,version,capabilities(canModifyContent,canDownload),shortcutDetails(targetId)",
+            ),
+            ("supportsAllDrives", "true"),
+        ];
+        self.get_json(&format!("{}/files/{id}", self.api_url), &params)
     }
 
     fn list_files(
@@ -546,13 +569,7 @@ impl GoogleDrive {
             if let Some(value) = &page_token {
                 params.push(("pageToken", value.clone()));
             }
-            let page: FilePage = self
-                .request(&format!("{}/files", self.api_url))
-                .query(&params)
-                .send()
-                .and_then(reqwest::blocking::Response::error_for_status)
-                .and_then(reqwest::blocking::Response::json)
-                .map_err(io::Error::other)?;
+            let page: FilePage = self.get_json(&format!("{}/files", self.api_url), &params)?;
             output.extend(page.files);
             page_token = page.next_page_token;
             if page_token.is_none() {
@@ -573,13 +590,7 @@ impl GoogleDrive {
             if let Some(value) = &page_token {
                 params.push(("pageToken", value.clone()));
             }
-            let page: DrivePage = self
-                .request(&format!("{}/drives", self.api_url))
-                .query(&params)
-                .send()
-                .and_then(reqwest::blocking::Response::error_for_status)
-                .and_then(reqwest::blocking::Response::json)
-                .map_err(io::Error::other)?;
+            let page: DrivePage = self.get_json(&format!("{}/drives", self.api_url), &params)?;
             output.extend(page.drives);
             page_token = page.next_page_token;
             if page_token.is_none() {
