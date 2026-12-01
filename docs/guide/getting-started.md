@@ -6,7 +6,7 @@ description: "Install FSK, implement a read-only filesystem, and mount it as a n
 Mount a read-only volume with five methods. The filesystem below exposes one file,
 `hello.txt`, in the root directory.
 
-You need Rust 1.85 or later, and the platform component from
+You need Rust 1.95 or later, and the platform component from
 [Platform setup](platform-setup.md): `FSK.app` on macOS, FUSE on Linux, or the Projected File
 System feature on Windows.
 

@@ -13,7 +13,7 @@
     <a href="https://crates.io/crates/fsk"><img src="https://img.shields.io/crates/v/fsk?style=flat-square" alt="crates.io"></a>
     <a href="https://docs.rs/fsk"><img src="https://img.shields.io/badge/docs-latest-blue.svg?style=flat-square" alt="docs.rs"></a>
     <a href="LICENSE"><img src="https://img.shields.io/crates/l/fsk?style=flat-square" alt="MIT license"></a>
-    <img src="https://img.shields.io/badge/MSRV-1.85-blue?style=flat-square" alt="MSRV 1.85">
+    <img src="https://img.shields.io/badge/MSRV-1.95-blue?style=flat-square" alt="MSRV 1.95">
   </p>
 </div>
 
@@ -57,7 +57,7 @@ Add the crate:
 cargo add fsk
 ```
 
-Rust 1.85 or later is required.
+Rust 1.95 or later is required.
 
 ### Implement a filesystem
 

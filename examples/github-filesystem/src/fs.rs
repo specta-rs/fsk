@@ -637,7 +637,13 @@ impl Cache {
             "blob-by-sha:{}/{}/{}:{}",
             file.owner, file.repo, file.path, file.sha
         ));
-        self.root.join(format!("{digest:x}.blob"))
+        let mut name = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut name, "{byte:02x}");
+        }
+        name.push_str(".blob");
+        self.root.join(name)
     }
 
     fn materialize(

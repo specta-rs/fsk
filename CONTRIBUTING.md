@@ -346,7 +346,7 @@ Related variables used by the installer:
 
 ### Rust
 
-- Rust 1.85 or later, edition 2024. Install with
+- Rust 1.95 or later, edition 2024. Install with
   [rustup](https://rustup.rs).
 - The macOS release builds a universal app; install both Apple targets:
 
