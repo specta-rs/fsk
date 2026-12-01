@@ -42,7 +42,7 @@ const APP_PROTOCOL_MINOR_KEY: &str = "FSKProtocolMinor";
 const LEGACY_PROTOCOL_MAJOR: u16 = 1;
 const RELEASE_BASE_URL: &str = "https://github.com/specta-rs/fsk/releases/download";
 const RELEASE_API_URL: &str = "https://api.github.com/repos/specta-rs/fsk/releases/tags";
-const STALE_ENTRY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const STALE_ENTRY_AGE: Duration = Duration::from_hours(24);
 const AUTHORIZATION_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AUTHORIZATION_OUTPUT_BYTES: usize = 64 * 1024;
@@ -1358,10 +1358,8 @@ fn finish_fallback_install(
     // The new app is in place, so a stale backup is not an installation
     // failure. Leave it behind rather than reporting a false error. Do not
     // remove a pre-existing backup when there was no destination to replace.
-    if destination_present {
-        if let Some(identity) = destination_identity {
-            let _ = remove_path_if_identity(backup, identity);
-        }
+    if destination_present && let Some(identity) = destination_identity {
+        let _ = remove_path_if_identity(backup, identity);
     }
     Ok(())
 }
@@ -1375,16 +1373,16 @@ fn rollback_fallback_validation(
     staging_expectation: StagingExpectation,
     error: io::Error,
 ) -> io::Error {
-    if destination_present {
-        if let Err(restore_error) = restore_backup(backup, destination, destination_identity) {
-            return io::Error::new(
-                restore_error.kind(),
-                format!(
-                    "staging validation failed ({error}) and the previous app could not be restored from {} ({restore_error})",
-                    backup.display()
-                ),
-            );
-        }
+    if destination_present
+        && let Err(restore_error) = restore_backup(backup, destination, destination_identity)
+    {
+        return io::Error::new(
+            restore_error.kind(),
+            format!(
+                "staging validation failed ({error}) and the previous app could not be restored from {} ({restore_error})",
+                backup.display()
+            ),
+        );
     }
     remove_owned_path(staging, staging_expectation.identity);
     error
@@ -2427,14 +2425,15 @@ fn output_with_timeout(
                 stderr_eof =
                     read_available(&mut stderr, &mut stderr_bytes, max_output_bytes, operation)?;
             }
-            if stdout_eof && stderr_eof {
-                if let Some(status) = status {
-                    return Ok(std::process::Output {
-                        status,
-                        stdout: stdout_bytes,
-                        stderr: stderr_bytes,
-                    });
-                }
+            if stdout_eof
+                && stderr_eof
+                && let Some(status) = status
+            {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: stdout_bytes,
+                    stderr: stderr_bytes,
+                });
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
@@ -3297,7 +3296,7 @@ TeamIdentifier=68994Z5PT3
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let old = parent.join(format!(
             ".FSK.app.backup-{}-1-0",
-            (now.checked_sub(Duration::from_secs(48 * 60 * 60)).unwrap()).as_nanos()
+            (now.checked_sub(Duration::from_hours(48)).unwrap()).as_nanos()
         ));
         let young = parent.join(format!(".FSK.app.backup-{}-1-0", now.as_nanos()));
         for backup in [&old, &young] {
@@ -3350,10 +3349,7 @@ TeamIdentifier=68994Z5PT3
         fs::create_dir(&young).unwrap();
         let old_file = fs::File::open(&old).unwrap();
         old_file
-            .set_times(
-                FileTimes::new()
-                    .set_modified(SystemTime::now() - Duration::from_secs(48 * 60 * 60)),
-            )
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_hours(48)))
             .unwrap();
 
         cleanup_stale_entries(parent, "FSK.app", "install").unwrap();
@@ -3374,10 +3370,7 @@ TeamIdentifier=68994Z5PT3
         fs::create_dir(&young).unwrap();
         fs::File::open(&old)
             .unwrap()
-            .set_times(
-                FileTimes::new()
-                    .set_modified(SystemTime::now() - Duration::from_secs(48 * 60 * 60)),
-            )
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_hours(48)))
             .unwrap();
 
         cleanup_stale_entries(parent, "FSK.app", "race").unwrap();
@@ -3393,11 +3386,11 @@ TeamIdentifier=68994Z5PT3
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let old = parent.join(format!(
             ".FSK.app.install-{}-1-0",
-            (now.checked_sub(Duration::from_secs(48 * 60 * 60)).unwrap()).as_nanos()
+            (now.checked_sub(Duration::from_hours(48)).unwrap()).as_nanos()
         ));
         let future = parent.join(format!(
             ".FSK.app.install-{}-1-0",
-            (now + Duration::from_secs(48 * 60 * 60)).as_nanos()
+            (now + Duration::from_hours(48)).as_nanos()
         ));
         fs::create_dir(&old).unwrap();
         fs::create_dir(&future).unwrap();
@@ -3421,8 +3414,7 @@ TeamIdentifier=68994Z5PT3
         let old_file = fs::File::open(&unrelated).unwrap();
         old_file
             .set_times(
-                FileTimes::new()
-                    .set_modified(SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60)),
+                FileTimes::new().set_modified(SystemTime::now() - Duration::from_hours(365 * 24)),
             )
             .unwrap();
 
@@ -3448,10 +3440,8 @@ TeamIdentifier=68994Z5PT3
         ));
         fs::create_dir(&backup).unwrap();
         let file = fs::File::open(&backup).unwrap();
-        file.set_times(
-            FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(48 * 60 * 60)),
-        )
-        .unwrap();
+        file.set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_hours(48)))
+            .unwrap();
 
         cleanup_stale_entries(parent, "FSK.app", "backup").unwrap();
 
@@ -3471,10 +3461,7 @@ TeamIdentifier=68994Z5PT3
         // Give the newer entry an older mtime to prove names win.
         fs::File::open(&newer)
             .unwrap()
-            .set_times(
-                FileTimes::new()
-                    .set_modified(SystemTime::now() - Duration::from_secs(48 * 60 * 60)),
-            )
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_hours(48)))
             .unwrap();
 
         assert_eq!(

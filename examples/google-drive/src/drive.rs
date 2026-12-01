@@ -1406,10 +1406,10 @@ fn cache_download(
 }
 
 fn bind_pre_content(metadata: RemoteMetadata, downloaded: DownloadedFile) -> Option<CachedFile> {
-    if let (Some(pre_content), Some(content)) = (&metadata.etag, &downloaded.etag) {
-        if etag_token(pre_content) != etag_token(content) {
-            return None;
-        }
+    if let (Some(pre_content), Some(content)) = (&metadata.etag, &downloaded.etag)
+        && etag_token(pre_content) != etag_token(content)
+    {
+        return None;
     }
     Some(CachedFile {
         version: Some(metadata.version),

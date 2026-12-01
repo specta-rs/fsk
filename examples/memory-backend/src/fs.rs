@@ -681,11 +681,11 @@ impl Filesystem for MemoryFileSystem {
             destination_state.metadata.modified_ns = now_ns();
             moved_node.state.write().metadata.parent = destination_parent;
         }
-        if let Some(replaced) = replaced_inode {
-            if let Some((_, node)) = self.nodes.remove(&replaced) {
-                self.used_bytes
-                    .fetch_sub(node.state.read().metadata.allocated_size, Ordering::Relaxed);
-            }
+        if let Some(replaced) = replaced_inode
+            && let Some((_, node)) = self.nodes.remove(&replaced)
+        {
+            self.used_bytes
+                .fetch_sub(node.state.read().metadata.allocated_size, Ordering::Relaxed);
         }
         self.log_rename(
             source_parent,
