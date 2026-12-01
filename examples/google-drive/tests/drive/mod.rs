@@ -1946,6 +1946,51 @@ fn stale_remote_versions_are_rejected_and_drive_quota_stays_authoritative() {
     assert_eq!(stats.available_bytes, 1_000);
 }
 
+#[test]
+fn listing_retries_transient_server_errors() {
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler_attempts = Arc::clone(&attempts);
+    let server = FakeServer::new(move |request| {
+        if request.path() != "/drive/v3/files" {
+            return FakeResponse {
+                status: "404 Not Found",
+                headers: vec![],
+                body: Vec::new(),
+            };
+        }
+        if handler_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return FakeResponse {
+                status: "500 Internal Server Error",
+                headers: vec![],
+                body: b"backend error".to_vec(),
+            };
+        }
+        FakeResponse::json(
+            serde_json::json!({
+                "files": [{
+                    "id": "id",
+                    "name": "hello.txt",
+                    "mimeType": "text/plain"
+                }]
+            })
+            .to_string(),
+        )
+    });
+    let mut filesystem = filesystem();
+    filesystem.client = Client::builder()
+        .no_proxy()
+        .build()
+        .expect("fake Drive client");
+    filesystem.api_url = format!("{}/drive/v3", server.base_url());
+
+    let files = filesystem
+        .list_files("user", None, Some("trashed = false"))
+        .expect("list files after a transient 500");
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
 /// Mount a real Drive account through FUSE and read the CI fixture.
 ///
 /// Ignored by default because it needs network access, Google credentials, and
