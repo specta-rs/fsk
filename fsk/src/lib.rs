@@ -216,9 +216,11 @@
 //!
 //! A [`LocalFile`] path must stay readable and unchanged until
 //! [`NetworkFilesystem::close_file`] returns. The adapter does not own cache
-//! eviction; it only tells the backend when the kernel has finished with a
-//! lease. Return [`NetworkFile::Remote`] for writes unless the backend can make
-//! them durable itself.
+//! eviction; it normally tells the backend when the kernel has finished with a
+//! lease. On macOS it can also close an OPEN whose response failed or was never
+//! acknowledged, before Swift opened a local descriptor. Return
+//! [`NetworkFile::Remote`] for writes unless the backend can make them durable
+//! itself.
 //!
 //! # Evicting hydrated content
 //!
@@ -316,7 +318,9 @@
 //! # Mounting
 //!
 //! [`MountSession`] owns the mount and the service that answers the kernel.
-//! Dropping it unmounts the volume and releases file leases:
+//! Dropping it attempts to unmount and always stops the local service, then
+//! releases file leases. If the platform unmount fails, the path can remain
+//! mounted:
 //!
 //! ```no_run
 //! # use fsk::{Filesystem, MountSession};

@@ -30,7 +30,9 @@ pub const PROTOCOL_MAJOR: u16 = 1;
 /// reserved bytes. Peers use the lower of the two advertised minor versions, so
 /// an old app keeps working with a new SDK and vice versa. Bump it whenever an
 /// opcode or field is added.
-pub const PROTOCOL_MINOR: u16 = 1;
+pub const PROTOCOL_MINOR: u16 = 2;
+/// Revision that adds explicit acknowledgement for installed OPEN leases.
+pub(crate) const LEASE_ACK_MINOR: u16 = 2;
 pub(crate) const HEADER_LEN: usize = 24;
 pub(crate) const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -52,6 +54,9 @@ pub(crate) mod opcode {
     pub const SYNC: u16 = 14;
     pub const OPEN: u16 = 15;
     pub const CLOSE: u16 = 16;
+    /// A little-endian `u64` lease ID; returns an empty success response.
+    /// Must arrive on the connection that created the pending OPEN lease.
+    pub const ACK_LEASE: u16 = 17;
 }
 
 pub(crate) enum ServiceBackend {
@@ -75,12 +80,23 @@ impl ServiceBackend {
     }
 }
 
+struct Lease {
+    inode: u64,
+    file: NetworkFile,
+    pending_connection: Option<u64>,
+}
+
 pub(crate) struct Service {
     backend: ServiceBackend,
     token: [u8; 32],
     raw_mask: RawEventMask,
-    leases: Mutex<HashMap<u64, (u64, NetworkFile)>>,
+    /// Acknowledged leases belong to kernel opens and survive reconnects.
+    /// Pending leases retain their creating connection until that same
+    /// connection sends `ACK_LEASE`, so disconnect cleanup can release only
+    /// opens Swift never acknowledged.
+    leases: Mutex<HashMap<u64, Lease>>,
     next_lease: AtomicU64,
+    next_connection: AtomicU64,
 }
 
 impl Service {
@@ -92,6 +108,7 @@ impl Service {
             raw_mask,
             leases: Mutex::new(HashMap::new()),
             next_lease: AtomicU64::new(1),
+            next_connection: AtomicU64::new(1),
         }
     }
 
@@ -103,11 +120,17 @@ impl Service {
             raw_mask,
             leases: Mutex::new(HashMap::new()),
             next_lease: AtomicU64::new(1),
+            next_connection: AtomicU64::new(1),
         }
     }
 
     pub(crate) fn serve_connection(&self, mut stream: UnixStream) -> io::Result<()> {
         stream.set_nonblocking(false)?;
+        let connection_id = self.next_connection.fetch_add(1, Ordering::Relaxed).max(1);
+        let _connection_cleanup = ConnectionCleanup {
+            service: self,
+            connection_id,
+        };
         let request = Request::read(&mut stream)?;
         if request.major != PROTOCOL_MAJOR {
             write_response(&mut stream, request.id, PROTOCOL_MINOR, libc::EPROTO, &[])?;
@@ -123,6 +146,7 @@ impl Service {
         // The app and the SDK each advertise the newest revision they
         // understand; both then restrict themselves to the lower one.
         let negotiated_minor = request.minor.min(PROTOCOL_MINOR);
+        let requires_lease_ack = negotiated_minor >= LEASE_ACK_MINOR;
         write_response(&mut stream, request.id, negotiated_minor, 0, &[])?;
 
         loop {
@@ -147,12 +171,35 @@ impl Service {
                 return Err(protocol_mismatch(request.major, request.minor));
             }
             let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.dispatch(request.id, request.operation, &request.payload)
+                self.dispatch_for_connection(
+                    connection_id,
+                    requires_lease_ack,
+                    request.id,
+                    request.operation,
+                    &request.payload,
+                )
             }))
             .unwrap_or(Err(Error::IO));
+            let mut pending_cleanup = if request.operation == opcode::OPEN {
+                response
+                    .as_ref()
+                    .ok()
+                    .and_then(|body| Decoder::new(body).u64().ok())
+                    .filter(|lease| *lease != 0)
+                    .map(|lease| PendingLeaseCleanup {
+                        service: self,
+                        lease,
+                        armed: true,
+                    })
+            } else {
+                None
+            };
             match response {
                 Ok(body) => {
                     write_response(&mut stream, request.id, negotiated_minor, 0, &body)?;
+                    if let Some(cleanup) = &mut pending_cleanup {
+                        cleanup.armed = false;
+                    }
                 }
                 Err(error) => write_response(
                     &mut stream,
@@ -165,8 +212,20 @@ impl Service {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     fn dispatch(&self, request_id: u64, operation: u16, payload: &[u8]) -> crate::Result<Vec<u8>> {
+        self.dispatch_for_connection(0, false, request_id, operation, payload)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_for_connection(
+        &self,
+        connection_id: u64,
+        requires_lease_ack: bool,
+        request_id: u64,
+        operation: u16,
+        payload: &[u8],
+    ) -> crate::Result<Vec<u8>> {
         let fs = self.backend.filesystem();
         if let Some(raw_operation) = raw_operation(operation)
             && self.raw_mask.contains(raw_operation)
@@ -188,6 +247,13 @@ impl Service {
                 buffer: None,
             };
             if let RawOutcome::Reject(error) = fs.raw_event(event) {
+                // The extension has already released its open state. Close
+                // the lease even though the reply will report the rejection.
+                if raw_operation == Operation::Close
+                    && let Ok(lease) = Decoder::new(payload).u64()
+                {
+                    let _ = self.close(lease);
+                }
                 return Err(error);
             }
         }
@@ -340,7 +406,19 @@ impl Service {
                 fs.synchronize()?;
                 Ok(Vec::new())
             }
-            opcode::OPEN => self.open(input.u64()?, input.u8()? != 0),
+            opcode::ACK_LEASE => {
+                if !requires_lease_ack {
+                    return Err(Error::NOT_SUPPORTED);
+                }
+                self.ack_lease(connection_id, input.u64()?)?;
+                Ok(Vec::new())
+            }
+            opcode::OPEN => self.open(
+                connection_id,
+                requires_lease_ack,
+                input.u64()?,
+                input.u8()? != 0,
+            ),
             opcode::CLOSE => {
                 self.close(input.u64()?)?;
                 Ok(Vec::new())
@@ -349,7 +427,13 @@ impl Service {
         }
     }
 
-    fn open(&self, inode: u64, writable: bool) -> crate::Result<Vec<u8>> {
+    fn open(
+        &self,
+        connection_id: u64,
+        requires_lease_ack: bool,
+        inode: u64,
+        writable: bool,
+    ) -> crate::Result<Vec<u8>> {
         let Some(network) = self.backend.network() else {
             return Ok(vec![0; 17]);
         };
@@ -368,17 +452,89 @@ impl Service {
                 output.bytes(local.path().as_os_str().as_encoded_bytes());
             }
         }
-        self.leases.lock().insert(lease, (inode, file));
+        self.leases.lock().insert(
+            lease,
+            Lease {
+                inode,
+                file,
+                pending_connection: requires_lease_ack.then_some(connection_id),
+            },
+        );
         Ok(output.finish())
     }
 
+    fn ack_lease(&self, connection_id: u64, lease: u64) -> crate::Result<()> {
+        if lease == 0 {
+            return Ok(());
+        }
+        let mut leases = self.leases.lock();
+        let entry = leases.get_mut(&lease).ok_or(Error::INVALID)?;
+        if entry.pending_connection != Some(connection_id) {
+            return Err(Error::INVALID);
+        }
+        entry.pending_connection = None;
+        Ok(())
+    }
+
+    /// Closing an absent lease succeeds so a lost ACK response or repeated
+    /// CLOSE cannot turn already-completed cleanup into a protocol error.
     fn close(&self, lease: u64) -> crate::Result<()> {
         if lease == 0 {
             return Ok(());
         }
+        let Some(lease) = self.leases.lock().remove(&lease) else {
+            return Ok(());
+        };
         let network = self.backend.network().ok_or(Error::INVALID)?;
-        let (inode, file) = self.leases.lock().remove(&lease).ok_or(Error::INVALID)?;
-        network.close_file(inode, file)
+        network.close_file(lease.inode, lease.file)
+    }
+}
+
+/// Releases leases still awaiting acknowledgement when their creating
+/// connection exits. Acknowledged leases are left untouched.
+struct ConnectionCleanup<'a> {
+    service: &'a Service,
+    connection_id: u64,
+}
+
+impl Drop for ConnectionCleanup<'_> {
+    fn drop(&mut self) {
+        let files = {
+            let mut leases = self.service.leases.lock();
+            let pending: Vec<u64> = leases
+                .iter()
+                .filter_map(|(id, lease)| {
+                    (lease.pending_connection == Some(self.connection_id)).then_some(*id)
+                })
+                .collect();
+            pending
+                .into_iter()
+                .filter_map(|id| leases.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        let Some(network) = self.service.backend.network() else {
+            return;
+        };
+        for lease in files {
+            let _ = network.close_file(lease.inode, lease.file);
+        }
+    }
+}
+
+/// Releases an OPEN lease if its response write fails. A successful write
+/// disarms immediate cleanup: ACK-mode leases remain pending on their creating
+/// connection, while legacy leases are acknowledged by the write itself.
+struct PendingLeaseCleanup<'a> {
+    service: &'a Service,
+    lease: u64,
+    armed: bool,
+}
+
+impl Drop for PendingLeaseCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.service.close(self.lease);
+        }
     }
 }
 
@@ -408,8 +564,8 @@ impl Drop for Service {
         let Some(network) = self.backend.network() else {
             return;
         };
-        for (_, (inode, file)) in self.leases.get_mut().drain() {
-            let _ = network.close_file(inode, file);
+        for (_, lease) in self.leases.get_mut().drain() {
+            let _ = network.close_file(lease.inode, lease.file);
         }
     }
 }
@@ -682,6 +838,87 @@ mod tests {
         os::{fd::AsRawFd, unix::net::UnixStream},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn rejected_close_still_releases_the_network_lease_once() {
+        struct RejectClose {
+            close_calls: Arc<AtomicU64>,
+        }
+
+        impl Filesystem for RejectClose {
+            fn statfs(&self) -> crate::Result<crate::StatFs> {
+                unreachable!()
+            }
+
+            fn metadata(&self, _: u64) -> crate::Result<crate::Metadata> {
+                unreachable!()
+            }
+
+            fn lookup(&self, _: u64, _: &[u8]) -> crate::Result<(u64, FileType)> {
+                unreachable!()
+            }
+
+            fn read_directory(
+                &self,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: &mut dyn DirectorySink,
+            ) -> crate::Result<ReadDirectoryResult> {
+                unreachable!()
+            }
+
+            fn read(&self, _: u64, _: u64, _: &mut [u8]) -> crate::Result<usize> {
+                unreachable!()
+            }
+
+            fn raw_event_mask(&self) -> RawEventMask {
+                RawEventMask::operation(Operation::Close)
+            }
+
+            fn raw_event(&self, event: RawEvent<'_>) -> RawOutcome {
+                assert_eq!(event.operation, Operation::Close);
+                RawOutcome::Reject(Error::NOT_SUPPORTED)
+            }
+        }
+
+        impl NetworkFilesystem for RejectClose {
+            fn close_file(&self, inode: u64, file: NetworkFile) -> crate::Result<()> {
+                assert_eq!(inode, 2);
+                assert_eq!(file, NetworkFile::Remote);
+                self.close_calls.fetch_add(1, Ordering::Relaxed);
+                Err(Error::IO)
+            }
+        }
+
+        let close_calls = Arc::new(AtomicU64::new(0));
+        let service = Service::network(
+            RejectClose {
+                close_calls: Arc::clone(&close_calls),
+            },
+            [7; 32],
+        );
+        let mut open = Encoder::with_capacity(9);
+        open.u64(2);
+        open.u8(0);
+        let opened = service.dispatch(1, opcode::OPEN, &open.finish()).unwrap();
+        let lease = Decoder::new(&opened).u64().unwrap();
+        assert_ne!(lease, 0);
+
+        assert_eq!(
+            service.dispatch(2, opcode::CLOSE, &lease.to_le_bytes()),
+            Err(Error::NOT_SUPPORTED)
+        );
+        assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+        assert!(!service.leases.lock().contains_key(&lease));
+
+        assert_eq!(
+            service.dispatch(3, opcode::CLOSE, &lease.to_le_bytes()),
+            Err(Error::NOT_SUPPORTED)
+        );
+        drop(service);
+        assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn authenticated_connection_serves_metadata() {
@@ -973,3 +1210,7 @@ mod tests {
         value.split("</integer>").next()?.trim().parse().ok()
     }
 }
+
+#[cfg(test)]
+#[path = "ipc_audit_tests.rs"]
+mod audit_tests;

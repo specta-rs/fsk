@@ -232,6 +232,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "fsk"
 version = "0.2.0"
 dependencies = [
@@ -250,6 +260,7 @@ dependencies = [
  "base64 0.23.1",
  "ctrlc",
  "filetime",
+ "fs2",
  "fsk",
  "parking_lot 0.13.0",
  "reqwest",
@@ -287,6 +298,7 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "fsk",
+ "tempfile",
 ]
 
 [[package]]

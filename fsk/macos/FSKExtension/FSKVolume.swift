@@ -1,10 +1,20 @@
 import Foundation
 // FSKit volume operations.
 import FSKit
+import ObjectiveC
 import os
 
 private let rootInode: UInt64 = 1
-private let directoryCookieBias: UInt64 = 2
+private let directoryCookieBias: UInt64 = fskDirectoryCookieBias
+private typealias FSKTryReclaimIMP = @convention(c) (
+    FSItem,
+    Selector,
+    @convention(block) () -> Void
+) -> Bool
+
+private final class FSKItemCache: @unchecked Sendable {
+    var items: [UInt64: FSKItem] = [:]
+}
 
 final class FSKVolume: FSVolume,
     FSVolume.Operations,
@@ -14,7 +24,7 @@ final class FSKVolume: FSVolume,
 {
     let backend: RustBackend
     let rootItem = FSKItem(inode: rootInode, kind: .directory)
-    private let itemCache = OSAllocatedUnfairLock(initialState: [UInt64: FSKItem]())
+    private let itemCache = OSAllocatedUnfairLock(initialState: FSKItemCache())
 
     init(backend: RustBackend) {
         self.backend = backend
@@ -22,7 +32,7 @@ final class FSKVolume: FSVolume,
             volumeID: FSVolume.Identifier(uuid: UUID()),
             volumeName: FSFileName(string: "FSK")
         )
-        itemCache.withLock { $0[rootInode] = rootItem }
+        itemCache.withLock { $0.items[rootInode] = rootItem }
     }
 
     var maximumLinkCount: Int { 1 }
@@ -82,17 +92,24 @@ final class FSKVolume: FSVolume,
         options: FSDeactivateOptions = [],
         replyHandler: @escaping ((any Error)?) -> Void
     ) {
+        var firstError = backend.retryPendingCloses().map { posix($0) }
         let items = itemCache.withLock { cache -> [FSKItem] in
-            let items = Array(cache.values)
-            cache.removeAll(keepingCapacity: false)
+            let items = Array(cache.items.values)
+            cache.items.removeAll(keepingCapacity: false)
             return items
         }
         for item in items {
-            if let lease = item.releaseOpenState() {
-                try? backend.close(lease: lease)
+            do {
+                try closeOpenState(of: item)
+            } catch {
+                if firstError == nil { firstError = posix(error) }
+                itemCache.withLock { $0.items[item.inode] = item }
             }
         }
-        replyHandler(nil)
+        if firstError == nil, let pendingError = backend.retryPendingCloses() {
+            firstError = posix(pendingError)
+        }
+        replyHandler(firstError)
     }
 
     func synchronize(flags: FSSyncFlags, replyHandler: @escaping ((any Error)?) -> Void) {
@@ -115,7 +132,7 @@ final class FSKVolume: FSVolume,
         }
         do {
             let value = try backend.attributes(inode: item.inode)
-            replyHandler(attributes(value, wanted: desiredAttributes), nil)
+            replyHandler(try attributes(value, wanted: desiredAttributes), nil)
         } catch {
             replyHandler(nil, posix(error))
         }
@@ -134,36 +151,44 @@ final class FSKVolume: FSVolume,
         if newAttributes.isValid(.size) {
             update.valid |= UInt32(FSK_SET_SIZE)
             update.size = newAttributes.size
-            newAttributes.consumedAttributes.insert(.size)
         }
         if newAttributes.isValid(.mode) {
             update.valid |= UInt32(FSK_SET_MODE)
             update.mode = newAttributes.mode
-            newAttributes.consumedAttributes.insert(.mode)
         }
         if newAttributes.isValid(.uid) {
             update.valid |= UInt32(FSK_SET_UID)
             update.uid = newAttributes.uid
-            newAttributes.consumedAttributes.insert(.uid)
         }
         if newAttributes.isValid(.gid) {
             update.valid |= UInt32(FSK_SET_GID)
             update.gid = newAttributes.gid
-            newAttributes.consumedAttributes.insert(.gid)
         }
         if newAttributes.isValid(.accessTime) {
+            guard let value = nanoseconds(newAttributes.accessTime) else {
+                replyHandler(nil, POSIXError(.EOVERFLOW))
+                return
+            }
             update.valid |= UInt32(FSK_SET_ACCESSED_NS)
-            update.accessed_ns = nanoseconds(newAttributes.accessTime)
-            newAttributes.consumedAttributes.insert(.accessTime)
+            update.accessed_ns = value
         }
         if newAttributes.isValid(.modifyTime) {
+            guard let value = nanoseconds(newAttributes.modifyTime) else {
+                replyHandler(nil, POSIXError(.EOVERFLOW))
+                return
+            }
             update.valid |= UInt32(FSK_SET_MODIFIED_NS)
-            update.modified_ns = nanoseconds(newAttributes.modifyTime)
-            newAttributes.consumedAttributes.insert(.modifyTime)
+            update.modified_ns = value
         }
         do {
             let value = try backend.setAttributes(inode: item.inode, update: update)
-            replyHandler(attributes(value, wanted: nil), nil)
+            if newAttributes.isValid(.size) { newAttributes.consumedAttributes.insert(.size) }
+            if newAttributes.isValid(.mode) { newAttributes.consumedAttributes.insert(.mode) }
+            if newAttributes.isValid(.uid) { newAttributes.consumedAttributes.insert(.uid) }
+            if newAttributes.isValid(.gid) { newAttributes.consumedAttributes.insert(.gid) }
+            if newAttributes.isValid(.accessTime) { newAttributes.consumedAttributes.insert(.accessTime) }
+            if newAttributes.isValid(.modifyTime) { newAttributes.consumedAttributes.insert(.modifyTime) }
+            replyHandler(try attributes(value, wanted: nil), nil)
         } catch {
             replyHandler(nil, posix(error))
         }
@@ -192,13 +217,32 @@ final class FSKVolume: FSVolume,
             replyHandler(POSIXError(.EINVAL))
             return
         }
-        if item.inode != rootInode {
-            _ = itemCache.withLock { $0.removeValue(forKey: item.inode) }
+        let reclaimError = OSAllocatedUnfairLock<Error?>(initialState: nil)
+        let wasReclaimed = itemCache.withLock { cache -> Bool in
+            let cleanup: () -> Void = { [self] in
+                do {
+                    try closeOpenState(of: item)
+                } catch {
+                    reclaimError.withLockUnchecked { $0 = posix(error) }
+                }
+            }
+            let accepted: Bool
+            if #available(macOS 27.0, *) {
+                accepted = tryReclaim(item, block: cleanup)
+            } else {
+                cleanup()
+                accepted = true
+            }
+            if accepted,
+               reclaimError.withLock({ $0 }) == nil,
+               item.inode != rootInode
+            {
+                cache.items.removeValue(forKey: item.inode)
+            }
+            return accepted
         }
-        if let lease = item.releaseOpenState() {
-            try? backend.close(lease: lease)
-        }
-        replyHandler(nil)
+        let error = reclaimError.withLock { $0 }
+        replyHandler(wasReclaimed ? error : nil)
     }
 
     func readSymbolicLink(
@@ -232,6 +276,7 @@ final class FSKVolume: FSVolume,
         let mode = attributes.isValid(.mode) ? attributes.mode : (type == .directory ? 0o755 : 0o644)
         do {
             let inode = try backend.create(parent: directory.inode, name: name.data, kind: kind, mode: mode)
+            if attributes.isValid(.mode) { attributes.consumedAttributes.insert(.mode) }
             replyHandler(cachedItem(inode: inode, kind: type), name, nil)
         } catch {
             replyHandler(nil, nil, posix(error))
@@ -257,6 +302,7 @@ final class FSKVolume: FSVolume,
                 target: contents.data,
                 mode: mode
             )
+            if attributes.isValid(.mode) { attributes.consumedAttributes.insert(.mode) }
             replyHandler(cachedItem(inode: inode, kind: .symlink), name, nil)
         } catch {
             replyHandler(nil, nil, posix(error))
@@ -334,34 +380,40 @@ final class FSKVolume: FSVolume,
             return
         }
 
-        if requestedAttributes == nil && cookie.rawValue < directoryCookieBias {
-            if cookie.rawValue == 0 && !packer.packEntry(
-                name: FSFileName(string: "."),
-                itemType: .directory,
-                itemID: FSItem.Identifier(rawValue: directory.inode) ?? .invalid,
-                nextCookie: FSDirectoryCookie(1),
-                attributes: nil
-            ) {
-                replyHandler(verifier, nil)
-                return
-            }
-            let parent = (try? backend.attributes(inode: directory.inode).parent) ?? directory.inode
-            if !packer.packEntry(
-                name: FSFileName(string: ".."),
-                itemType: .directory,
-                itemID: FSItem.Identifier(rawValue: parent) ?? .invalid,
-                nextCookie: FSDirectoryCookie(directoryCookieBias),
-                attributes: nil
-            ) {
-                replyHandler(verifier, nil)
-                return
-            }
-        }
-
-        let rustCookie = cookie.rawValue >= directoryCookieBias
-            ? cookie.rawValue - directoryCookieBias
-            : 0
         do {
+            if requestedAttributes == nil && cookie.rawValue < directoryCookieBias {
+                if cookie.rawValue == 0 {
+                    let itemID = try itemIdentifier(directory.inode)
+                    if !packer.packEntry(
+                        name: FSFileName(string: "."),
+                        itemType: .directory,
+                        itemID: itemID,
+                        nextCookie: FSDirectoryCookie(1),
+                        attributes: nil
+                    ) {
+                        replyHandler(verifier, nil)
+                        return
+                    }
+                }
+                let parent = (try? backend.attributes(inode: directory.inode).parent) ?? directory.inode
+                let parentID: FSItem.Identifier = directory.inode == rootInode
+                    ? .parentOfRoot
+                    : try itemIdentifier(parent)
+                if !packer.packEntry(
+                    name: FSFileName(string: ".."),
+                    itemType: .directory,
+                    itemID: parentID,
+                    nextCookie: FSDirectoryCookie(directoryCookieBias),
+                    attributes: nil
+                ) {
+                    replyHandler(verifier, nil)
+                    return
+                }
+            }
+
+            let rustCookie = cookie.rawValue >= directoryCookieBias
+                ? cookie.rawValue - directoryCookieBias
+                : 0
             let batch = try backend.readDirectory(
                 inode: directory.inode,
                 cookie: rustCookie,
@@ -371,14 +423,15 @@ final class FSKVolume: FSVolume,
                 let entryAttributes: FSItem.Attributes?
                 if let requestedAttributes,
                    let raw = try? backend.attributes(inode: entry.inode) {
-                    entryAttributes = attributes(raw, wanted: requestedAttributes)
+                    entryAttributes = try attributes(raw, wanted: requestedAttributes)
                 } else {
                     entryAttributes = nil
                 }
+                let itemID = try itemIdentifier(entry.inode)
                 if !packer.packEntry(
                     name: FSFileName(data: batch.name(for: entry)),
                     itemType: itemType(entry.kind),
-                    itemID: FSItem.Identifier(rawValue: entry.inode) ?? .invalid,
+                    itemID: itemID,
                     nextCookie: FSDirectoryCookie(entry.next_cookie + directoryCookieBias),
                     attributes: entryAttributes
                 ) {
@@ -464,21 +517,42 @@ final class FSKVolume: FSVolume,
             replyHandler(nil)
             return
         }
+        let opened: RustOpenHandle
         do {
-            let opened = try backend.open(inode: item.inode, writable: modes.contains(.write))
-            guard item.install(opened) else {
-                // A second open of the same file shares the lease the first
-                // one created. Reads and writes go through the backend, so
-                // this open needs no extra state; only the duplicate lease
-                // has to be released.
-                try? backend.close(lease: opened.lease)
-                replyHandler(nil)
-                return
-            }
-            replyHandler(nil)
+            opened = try backend.open(inode: item.inode, writable: modes.contains(.write))
         } catch {
             replyHandler(posix(error))
+            return
         }
+        guard item.install(opened.file) else {
+            // A second open shares the first lease. Release the duplicate on
+            // its creating connection, then discard that connection even if
+            // the close fails so pending-lease cleanup can run.
+            do {
+                try opened.reject()
+                replyHandler(nil)
+            } catch {
+                replyHandler(posix(error))
+            }
+            return
+        }
+        do {
+            try opened.acknowledgeLease()
+        } catch let error as RustOpenAcknowledgementError {
+            item.removeOpenState(lease: opened.file.lease)
+            if !error.isTransport {
+                try? opened.reject()
+            }
+            replyHandler(posix(error.underlying))
+            return
+        } catch {
+            item.removeOpenState(lease: opened.file.lease)
+            try? opened.reject()
+            replyHandler(posix(error))
+            return
+        }
+        opened.finish()
+        replyHandler(nil)
     }
 
     func closeItem(
@@ -490,25 +564,64 @@ final class FSKVolume: FSVolume,
             replyHandler(POSIXError(.EINVAL))
             return
         }
-        guard modes.isEmpty, let lease = item.releaseOpenState() else {
+        guard modes.isEmpty else {
+            replyHandler(nil)
+            return
+        }
+        let lease: UInt64
+        switch item.beginClose() {
+        case .started(let value):
+            lease = value
+        case .idle, .closing:
             replyHandler(nil)
             return
         }
         do {
             try backend.close(lease: lease)
+            item.finishClose(lease: lease, succeeded: true)
             replyHandler(nil)
         } catch {
+            item.finishClose(lease: lease, succeeded: false)
             replyHandler(posix(error))
         }
     }
 
+    private func closeOpenState(of item: FSKItem) throws {
+        let lease: UInt64
+        switch item.beginClose() {
+        case .started(let value):
+            lease = value
+        case .idle:
+            return
+        case .closing:
+            throw POSIXError(.EBUSY)
+        }
+        do {
+            try backend.close(lease: lease)
+            item.finishClose(lease: lease, succeeded: true)
+        } catch {
+            item.finishClose(lease: lease, succeeded: false)
+            throw error
+        }
+    }
+
+    private func tryReclaim(_ item: FSItem, block: @escaping () -> Void) -> Bool {
+        let selector = NSSelectorFromString("tryReclaimWithBlock:")
+        guard let method = class_getInstanceMethod(FSItem.self, selector) else {
+            return false
+        }
+        let implementation = unsafeBitCast(method_getImplementation(method), to: FSKTryReclaimIMP.self)
+        let reclaimBlock: @convention(block) () -> Void = block
+        return implementation(item, selector, reclaimBlock)
+    }
+
     private func cachedItem(inode: UInt64, kind: FSItem.ItemType) -> FSKItem {
         itemCache.withLock { cache in
-            if let existing = cache[inode] {
+            if let existing = cache.items[inode] {
                 return existing
             }
             let item = FSKItem(inode: inode, kind: kind)
-            cache[inode] = item
+            cache.items[inode] = item
             return item
         }
     }
@@ -516,13 +629,15 @@ final class FSKVolume: FSVolume,
     private func attributes(
         _ value: FSKAttributes,
         wanted: FSItem.GetAttributesRequest?
-    ) -> FSItem.Attributes {
+    ) throws -> FSItem.Attributes {
         let result = FSItem.Attributes()
         func wants(_ attribute: FSItem.Attribute) -> Bool {
             wanted?.isAttributeWanted(attribute) ?? true
         }
-        if wants(.fileID) { result.fileID = FSItem.Identifier(rawValue: value.inode) ?? .invalid }
-        if wants(.parentID) { result.parentID = FSItem.Identifier(rawValue: value.parent) ?? .invalid }
+        if wants(.fileID) { result.fileID = try itemIdentifier(value.inode) }
+        if wants(.parentID) {
+            result.parentID = value.inode == rootInode ? .parentOfRoot : try itemIdentifier(value.parent)
+        }
         if wants(.type) { result.type = itemType(value.kind) }
         if wants(.mode) { result.mode = value.mode }
         if wants(.uid) { result.uid = value.uid }
@@ -532,7 +647,6 @@ final class FSKVolume: FSVolume,
         if wants(.allocSize) { result.allocSize = value.allocated_size }
         if wants(.birthTime) { result.birthTime = timespec(value.created_ns) }
         if wants(.modifyTime) { result.modifyTime = timespec(value.modified_ns) }
-        if wants(.changeTime) { result.changeTime = timespec(value.modified_ns) }
         if wants(.accessTime) { result.accessTime = timespec(value.accessed_ns) }
         if wants(.inhibitKernelOffloadedIO),
            backend.configuration.isNetwork,
@@ -541,6 +655,16 @@ final class FSKVolume: FSVolume,
             result.inhibitKernelOffloadedIO = true
         }
         return result
+    }
+
+    private func itemIdentifier(_ inode: UInt64) throws -> FSItem.Identifier {
+        guard inode != rootInode else { return .rootDirectory }
+        guard inode != 0 else { return .invalid }
+        let (rawValue, overflow) = inode.addingReportingOverflow(1)
+        guard !overflow, let identifier = FSItem.Identifier(rawValue: rawValue) else {
+            throw POSIXError(.EOVERFLOW)
+        }
+        return identifier
     }
 
     private func itemType(_ kind: UInt8) -> FSItem.ItemType {
@@ -571,8 +695,11 @@ final class FSKVolume: FSVolume,
         )
     }
 
-    private func nanoseconds(_ time: timespec) -> UInt64 {
-        guard time.tv_sec >= 0, time.tv_nsec >= 0 else { return 0 }
-        return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+    private func nanoseconds(_ time: timespec) -> UInt64? {
+        guard time.tv_sec >= 0, time.tv_nsec >= 0, time.tv_nsec < 1_000_000_000 else { return nil }
+        let (seconds, secondsOverflow) = UInt64(time.tv_sec).multipliedReportingOverflow(by: 1_000_000_000)
+        let (total, additionOverflow) = seconds.addingReportingOverflow(UInt64(time.tv_nsec))
+        guard !secondsOverflow, !additionOverflow else { return nil }
+        return total
     }
 }

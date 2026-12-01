@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- macOS IPC protocol 1.2 adds `ACK_LEASE`. Swift acknowledges an installed
+  OPEN lease on the connection that created it and holds that connection until
+  the ACK completes, avoiding an ACK-versus-disconnect cleanup race.
+
+### Changed
+
+- macOS `MountSession::unmount` now borrows the session immutably. A failed
+  `diskutil` attempt leaves the mount and IPC service running so the same
+  session binding can retry; dropping the session still attempts unmount and
+  always releases local resources.
+
+### Fixed
+
+- macOS network-file leases acknowledged with `ACK_LEASE` now follow the
+  kernel open and survive transport disconnects until a later `CLOSE`. If an
+  OPEN response fails or its creating connection disconnects before ACK, the
+  pending lease is released; `close_file` can therefore run before Swift ever
+  opened a local descriptor. Peers negotiating minor 0 or 1 retain successful
+  OPEN response writes as acknowledgement.
+
 ## 0.2.0 - 2026-11-12
 
 Everything here came out of building three filesystems outside the repository

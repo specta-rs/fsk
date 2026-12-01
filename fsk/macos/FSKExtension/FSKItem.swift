@@ -7,9 +7,16 @@ import os
 private struct OpenState: Sendable {
     let lease: UInt64
     let localDescriptor: Int32?
+    var closing = false
 }
 
 final class FSKItem: FSItem, @unchecked Sendable {
+    enum CloseBeginResult {
+        case idle
+        case closing
+        case started(lease: UInt64)
+    }
+
     let inode: UInt64
     let kind: FSItem.ItemType
     private let openState = OSAllocatedUnfairLock<OpenState?>(initialState: nil)
@@ -67,6 +74,33 @@ final class FSKItem: FSItem, @unchecked Sendable {
         }
     }
 
+    func beginClose() -> CloseBeginResult {
+        openState.withLockUnchecked { state in
+            guard var current = state else { return .idle }
+            guard !current.closing else { return .closing }
+            current.closing = true
+            state = current
+            return .started(lease: current.lease)
+        }
+    }
+
+    func finishClose(lease: UInt64, succeeded: Bool) {
+        let descriptor = openState.withLockUnchecked { state -> Int32? in
+            guard let current = state, current.lease == lease, current.closing else { return nil }
+            guard succeeded else {
+                var retry = current
+                retry.closing = false
+                state = retry
+                return nil
+            }
+            state = nil
+            return current.localDescriptor
+        }
+        if let descriptor {
+            Darwin.close(descriptor)
+        }
+    }
+
     func releaseOpenState() -> UInt64? {
         let state = openState.withLockUnchecked { state -> OpenState? in
             let previous = state
@@ -77,5 +111,16 @@ final class FSKItem: FSItem, @unchecked Sendable {
             Darwin.close(descriptor)
         }
         return state?.lease
+    }
+
+    func removeOpenState(lease: UInt64) {
+        let descriptor = openState.withLockUnchecked { state -> Int32? in
+            guard let current = state, current.lease == lease else { return nil }
+            state = nil
+            return current.localDescriptor
+        }
+        if let descriptor {
+            Darwin.close(descriptor)
+        }
     }
 }

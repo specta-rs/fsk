@@ -58,8 +58,25 @@ each user gets their own copy without needing administrator permission.
 `FSK.app` also sets `LSUIElement`, so it does not appear in the Dock or App
 Switcher; it only shows its setup window when launched.
 
-If a future macOS refuses to register an extension outside Applications, set
-`FSK_APP_PATH=/Applications/FSK.app` before calling the lifecycle helpers.
+Use `FSK_APP_PATH` only for a bundle under a private, owner-only parent, such as
+`$HOME/Library/Application Support/dev.specta.fsk/Development/FSK.app`. Do not
+use `/Applications`, `/tmp`, or a shared directory. A machine-wide
+`/Applications` installation requires a separate privileged installer and is
+not supported by this helper's staging path. The parent must also have
+restrictive ACLs; permission-mode checks do not enumerate POSIX ACLs.
+
+## FSKit identifier mapping
+
+FSKit reserves raw identifier values 1 and 2 for `rootDirectory` and
+`parentOfRoot`. The bridge therefore reports backend root inode 1 as
+`rootDirectory`, its parent as `parentOfRoot`, and every other valid backend
+inode `n` as `n + 1`. This keeps backend child inode 2 from colliding with the
+root identifier. Backend inode 0 maps to `invalid`.
+
+The shift reduces the representable non-root range to `2...UInt64.max - 1`.
+Backend inode `UInt64.max` cannot be represented without overflow, so metadata
+and directory-enumeration paths return `EOVERFLOW` instead of silently
+reporting an invalid identifier.
 
 ## Build and test
 

@@ -1,22 +1,28 @@
 use fsk::{
     DirectoryEntry, DirectorySink, Error, FileType, Filesystem, KernelCachePolicy, Metadata,
     NetworkConfiguration, NetworkFile, NetworkFilesystem, ROOT_INODE, ReadDirectoryResult, Result,
-    SetMetadata, StatFs, current_gid, current_uid,
+    SetMetadata, StatFs, current_gid, current_uid, now_ns,
 };
 use reqwest::blocking::Client;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, Read},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use unicode_normalization::UnicodeNormalization;
 
 const API: &str = "https://www.googleapis.com/drive/v3";
+const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const FOLDER: &str = "application/vnd.google-apps.folder";
 const SHORTCUT: &str = "application/vnd.google-apps.shortcut";
 const MAX_BUFFERED_FILE_SIZE: u64 = 256 * 1024 * 1024;
+// A continuously changing remote must not keep a read or write retrying forever.
+const MAX_DOWNLOAD_RETRIES: usize = 3;
 // Folder shortcuts and multi-parent folders turn the Drive listing into a DAG
 // whose aliases can multiply exponentially. Bound both the depth of a single
 // alias path and the total number of aliases one walk may create; realistic
@@ -174,6 +180,117 @@ struct RemoteFile {
     mime_type: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedFile {
+    // A version is stored only when metadata fetched before the content request
+    // (or an ETag match) verifies that it describes these bytes.
+    version: Option<String>,
+    etag: Option<String>,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FileCache {
+    entries: HashMap<String, CachedFile>,
+    // Listing versions are upload fallbacks only; they never identify cached bytes.
+    versions: HashMap<String, String>,
+    // Invalidations and uploads advance the epoch so in-flight responses can
+    // recognize that their bytes are no longer eligible to install.
+    epochs: HashMap<String, u64>,
+    // An invalidated epoch waits for matching bytes before mtime advances.
+    changed_epochs: HashMap<String, u64>,
+}
+
+impl FileCache {
+    fn epoch(&self, id: &str) -> u64 {
+        self.epochs.get(id).copied().unwrap_or(0)
+    }
+
+    fn invalidate(&mut self, id: &str) -> u64 {
+        self.entries.remove(id);
+        let epoch = self.epochs.entry(id.to_owned()).or_default();
+        *epoch += 1;
+        let epoch = *epoch;
+        self.changed_epochs.insert(id.to_owned(), epoch);
+        epoch
+    }
+
+    fn install_uploaded(&mut self, id: &str, version: String, data: Vec<u8>) {
+        let epoch = self.epochs.entry(id.to_owned()).or_default();
+        *epoch += 1;
+        self.entries.insert(
+            id.to_owned(),
+            CachedFile {
+                version: Some(version.clone()),
+                etag: None,
+                data,
+            },
+        );
+        self.versions.insert(id.to_owned(), version);
+        self.changed_epochs.remove(id);
+    }
+
+    fn install_local(&mut self, id: &str, data: Vec<u8>) {
+        let version = self.entries.get(id).and_then(|entry| entry.version.clone());
+        self.entries.insert(
+            id.to_owned(),
+            CachedFile {
+                version,
+                etag: None,
+                data,
+            },
+        );
+    }
+}
+
+enum DownloadPlan {
+    Retry,
+    Cached(Vec<u8>),
+    Fetch {
+        epoch: u64,
+        known_metadata: Option<RemoteMetadata>,
+    },
+}
+
+struct DownloadedFile {
+    data: Vec<u8>,
+    etag: Option<String>,
+}
+
+#[derive(Clone)]
+struct RemoteMetadata {
+    version: String,
+    // Keep the entity-tag exactly as received for upload If-Match.
+    etag: Option<String>,
+}
+
+impl CachedFile {
+    fn matches(&self, current: &RemoteMetadata) -> bool {
+        match (&self.etag, &current.etag) {
+            (Some(cached), Some(current)) => etag_token(cached)
+                .zip(etag_token(current))
+                .is_some_and(|(cached, current)| cached == current),
+            _ => self.version.as_deref() == Some(current.version.as_str()),
+        }
+    }
+
+    fn same_identity(&self, other: &Self) -> bool {
+        match (&self.etag, &other.etag) {
+            (Some(left), Some(right)) => etag_token(left)
+                .zip(etag_token(right))
+                .is_some_and(|(left, right)| left == right),
+            _ => self.version.is_some() && self.version == other.version,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CacheDownload {
+    Retry,
+    Existing(Vec<u8>),
+    Installed { data: Vec<u8>, changed: bool },
+}
+
 struct Node {
     parent: u64,
     name: Vec<u8>,
@@ -181,18 +298,21 @@ struct Node {
     size: u64,
     remote: Option<RemoteFile>,
     writable: bool,
+    generation: AtomicU64,
+    modified_ns: AtomicU64,
 }
 
 pub struct GoogleDrive {
     client: Client,
     token: String,
+    api_url: String,
+    upload_url: String,
     nodes: Vec<Node>,
     children: HashMap<u64, Vec<u64>>,
-    cache: Mutex<HashMap<String, Vec<u8>>>,
+    cache: Mutex<FileCache>,
     sizes: Mutex<HashMap<String, u64>>,
     writes: Mutex<()>,
     dirty: Mutex<HashSet<String>>,
-    versions: Mutex<HashMap<String, String>>,
     total_bytes: u64,
     free_bytes: u64,
 }
@@ -205,6 +325,8 @@ impl GoogleDrive {
                 .build()
                 .map_err(io::Error::other)?,
             token,
+            api_url: API.to_owned(),
+            upload_url: UPLOAD_API.to_owned(),
             nodes: vec![Node {
                 parent: ROOT_INODE,
                 name: Vec::new(),
@@ -212,13 +334,14 @@ impl GoogleDrive {
                 size: 0,
                 remote: None,
                 writable: false,
+                generation: AtomicU64::new(1),
+                modified_ns: AtomicU64::new(0),
             }],
             children: HashMap::new(),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(FileCache::default()),
             sizes: Mutex::new(HashMap::new()),
             writes: Mutex::new(()),
             dirty: Mutex::new(HashSet::new()),
-            versions: Mutex::new(HashMap::new()),
             total_bytes: u64::MAX,
             free_bytes: u64::MAX,
         };
@@ -279,25 +402,44 @@ impl GoogleDrive {
     // documents. Materialize those during indexing so getattr can return the
     // exact size; ordinary files remain lazy.
     fn hydrate_exports(&mut self) {
-        let exports: Vec<_> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| {
-                let remote = node.remote.as_ref()?;
-                export_format(&remote.mime_type).1?;
-                Some((u64::try_from(index + 1).ok()?, remote.clone()))
-            })
-            .collect();
-        for (inode, remote) in exports {
-            if let Ok(data) = self.download(&remote) {
-                let index = inode_index(inode).expect("allocated inode fits usize");
-                self.nodes[index].size = u64::try_from(data.len()).unwrap_or(u64::MAX);
-            } else {
-                let index = inode_index(inode).expect("allocated inode fits usize");
-                let parent = self.nodes[index].parent;
-                if let Some(children) = self.children.get_mut(&parent) {
-                    children.retain(|child| *child != inode);
+        // Aliases share one remote id, so download each export once during
+        // indexing instead of multiplying requests across the mounted tree.
+        let mut exports: HashMap<String, (RemoteFile, Vec<u64>)> = HashMap::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            let Some(remote) = node.remote.as_ref() else {
+                continue;
+            };
+            if export_format(&remote.mime_type).1.is_none() {
+                continue;
+            }
+            let Ok(inode) = u64::try_from(index + 1) else {
+                continue;
+            };
+            exports
+                .entry(remote.id.clone())
+                .or_insert_with(|| (remote.clone(), Vec::new()))
+                .1
+                .push(inode);
+        }
+        let mut exports: Vec<_> = exports.into_values().collect();
+        exports.sort_by(|left, right| left.0.id.cmp(&right.0.id));
+        for (remote, inodes) in exports {
+            match self.download(&remote) {
+                Ok(data) => {
+                    let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                    for inode in inodes {
+                        let index = inode_index(inode).expect("allocated inode fits usize");
+                        self.nodes[index].size = size;
+                    }
+                }
+                Err(error) => {
+                    // Keep the entry so a transient export failure does not
+                    // silently remove a document from the mounted namespace. A
+                    // later read retries the export and refreshes its size.
+                    eprintln!(
+                        "drive: could not hydrate export {} for inodes {inodes:?}: {error:?}",
+                        remote.id
+                    );
                 }
             }
         }
@@ -309,7 +451,7 @@ impl GoogleDrive {
 
     fn load_quota(&mut self) -> io::Result<()> {
         let about: About = self
-            .request(&format!("{API}/about"))
+            .request(&format!("{}/about", self.api_url))
             .query(&[("fields", "storageQuota(limit,usage)")])
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
@@ -329,7 +471,7 @@ impl GoogleDrive {
 
     fn resolve_root_id(&self) -> io::Result<String> {
         let root: RootFile = self
-            .request(&format!("{API}/files/root"))
+            .request(&format!("{}/files/root", self.api_url))
             .query(&[("fields", "id")])
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
@@ -361,7 +503,7 @@ impl GoogleDrive {
     }
 
     fn get_file(&self, id: &str) -> io::Result<DriveFile> {
-        self.request(&format!("{API}/files/{id}"))
+        self.request(&format!("{}/files/{id}", self.api_url))
             .query(&[
                 (
                     "fields",
@@ -405,7 +547,7 @@ impl GoogleDrive {
                 params.push(("pageToken", value.clone()));
             }
             let page: FilePage = self
-                .request(&format!("{API}/files"))
+                .request(&format!("{}/files", self.api_url))
                 .query(&params)
                 .send()
                 .and_then(reqwest::blocking::Response::error_for_status)
@@ -432,7 +574,7 @@ impl GoogleDrive {
                 params.push(("pageToken", value.clone()));
             }
             let page: DrivePage = self
-                .request(&format!("{API}/drives"))
+                .request(&format!("{}/drives", self.api_url))
                 .query(&params)
                 .send()
                 .and_then(reqwest::blocking::Response::error_for_status)
@@ -643,9 +785,10 @@ impl GoogleDrive {
         };
         let writable = drive_file_is_writable(file);
         if kind == FileType::File {
-            self.versions
+            self.cache
                 .get_mut()
-                .expect("version mutex is not poisoned during indexing")
+                .expect("cache mutex is not poisoned during indexing")
+                .versions
                 .entry(remote_id.to_owned())
                 .or_insert_with(|| version.to_owned());
         }
@@ -684,28 +827,211 @@ impl GoogleDrive {
             size,
             remote,
             writable,
+            generation: AtomicU64::new(1),
+            modified_ns: AtomicU64::new(0),
         });
         self.children.entry(parent).or_default().push(inode);
         inode
     }
 
     fn download(&self, remote: &RemoteFile) -> Result<Vec<u8>> {
-        if let Some(data) = self.cache.lock().map_err(|_| Error(5))?.get(&remote.id) {
-            return Ok(data.clone());
+        if self.is_dirty(&remote.id)? {
+            return self.cached_download(&remote.id);
         }
+
+        download_with_retries(|| {
+            // Revalidation and invalidation must exclude writes. Otherwise a
+            // clean read could remove a buffer that a concurrent write made
+            // dirty. Content GETs stay outside this lock so downloads can run
+            // concurrently.
+            let plan = {
+                let _write_guard = self.writes.lock().map_err(|_| Error::IO)?;
+                if self.is_dirty(&remote.id)? {
+                    DownloadPlan::Cached(self.cached_download(&remote.id)?)
+                } else {
+                    self.revalidate_cached_download(remote)?
+                }
+            };
+            if let Some(data) = self.finish_download(remote, plan)? {
+                return Ok(Some(data));
+            }
+            Ok(None)
+        })
+    }
+
+    // Mutations already hold `writes`; revalidate without taking it again.
+    fn download_for_write(&self, remote: &RemoteFile) -> Result<Vec<u8>> {
+        download_with_retries(|| {
+            let plan = if self.is_dirty(&remote.id)? {
+                DownloadPlan::Cached(self.cached_download(&remote.id)?)
+            } else {
+                self.revalidate_cached_download(remote)?
+            };
+            if let Some(data) = self.finish_download(remote, plan)? {
+                return Ok(Some(data));
+            }
+            Ok(None)
+        })
+    }
+
+    fn is_dirty(&self, id: &str) -> Result<bool> {
+        Ok(self.dirty.lock().map_err(|_| Error::IO)?.contains(id))
+    }
+
+    fn cached_download(&self, id: &str) -> Result<Vec<u8>> {
+        self.cache
+            .lock()
+            .map_err(|_| Error::IO)?
+            .entries
+            .get(id)
+            .map(|entry| entry.data.clone())
+            .ok_or(Error::IO)
+    }
+
+    fn revalidate_cached_download(&self, remote: &RemoteFile) -> Result<DownloadPlan> {
+        let cached = {
+            let cache = self.cache.lock().map_err(|_| Error::IO)?;
+            (
+                cache.entries.get(&remote.id).cloned(),
+                cache.epoch(&remote.id),
+            )
+        };
+        let (cached, epoch) = cached;
+        let Some(cached) = cached else {
+            return Ok(DownloadPlan::Fetch {
+                epoch,
+                known_metadata: None,
+            });
+        };
+
+        // A remote id is immutable, but its bytes are not. Compare the server
+        // version with the version that produced the cached bytes.
+        let current = self.remote_metadata(&remote.id)?;
+        if cached.matches(&current) {
+            let mut cache = self.cache.lock().map_err(|_| Error::IO)?;
+            let unchanged = cache.epoch(&remote.id) == epoch
+                && cache.entries.get(&remote.id).is_some_and(|entry| {
+                    entry.version == cached.version && entry.etag == cached.etag
+                });
+            if !unchanged {
+                return Ok(DownloadPlan::Retry);
+            }
+            let matched_by_etag = cached.etag.is_some() && current.etag.is_some();
+            if matched_by_etag {
+                let verified_version = Some(current.version.clone());
+                if verified_version != cached.version {
+                    if let Some(entry) = cache.entries.get_mut(&remote.id) {
+                        entry.version.clone_from(&verified_version);
+                    }
+                    cache
+                        .versions
+                        .insert(remote.id.clone(), current.version.clone());
+                }
+            }
+            return Ok(DownloadPlan::Cached(cached.data));
+        }
+
+        let mut cache = self.cache.lock().map_err(|_| Error::IO)?;
+        if cache.epoch(&remote.id) != epoch
+            || cache
+                .entries
+                .get(&remote.id)
+                .is_none_or(|entry| !entry.same_identity(&cached))
+        {
+            return Ok(DownloadPlan::Retry);
+        }
+        let epoch = cache.invalidate(&remote.id);
+        drop(cache);
+        self.sizes.lock().map_err(|_| Error::IO)?.remove(&remote.id);
+        Ok(DownloadPlan::Fetch {
+            epoch,
+            known_metadata: Some(current),
+        })
+    }
+
+    fn finish_download(&self, remote: &RemoteFile, plan: DownloadPlan) -> Result<Option<Vec<u8>>> {
+        match plan {
+            DownloadPlan::Retry => Ok(None),
+            DownloadPlan::Cached(data) => Ok(Some(data)),
+            DownloadPlan::Fetch {
+                epoch,
+                known_metadata,
+            } => {
+                let Some(cached) = self.fetch_cached_file(remote, known_metadata)? else {
+                    return Ok(None);
+                };
+                match cache_download(&self.cache, &self.dirty, &remote.id, cached, epoch)? {
+                    CacheDownload::Retry => Ok(None),
+                    CacheDownload::Existing(data) => Ok(Some(data)),
+                    CacheDownload::Installed { data, changed } => {
+                        if changed {
+                            self.note_content_change(&remote.id);
+                        }
+                        Ok(Some(data))
+                    }
+                }
+            }
+        }
+    }
+
+    fn fetch_cached_file(
+        &self,
+        remote: &RemoteFile,
+        known_metadata: Option<RemoteMetadata>,
+    ) -> Result<Option<CachedFile>> {
+        if let Some(metadata) = known_metadata {
+            let downloaded = self.download_content(remote, false)?.ok_or(Error::IO)?;
+            return Ok(bind_pre_content(metadata, downloaded));
+        }
+
+        // Probe the content response first. An ETag identifies these exact
+        // bytes without another API call. If it is absent, discard the body and
+        // fetch metadata before the content request whose bytes we will cache.
+        // This deliberately costs a second content request: caching the probe
+        // would require post-content metadata and could mislabel older bytes.
+        if let Some(downloaded) = self.download_content(remote, true)? {
+            return Ok(Some(CachedFile {
+                version: None,
+                etag: downloaded.etag,
+                data: downloaded.data,
+            }));
+        }
+        let metadata = self.remote_metadata(&remote.id)?;
+        let downloaded = self.download_content(remote, false)?.ok_or(Error::IO)?;
+        Ok(bind_pre_content(metadata, downloaded))
+    }
+
+    fn download_content(
+        &self,
+        remote: &RemoteFile,
+        require_etag: bool,
+    ) -> Result<Option<DownloadedFile>> {
         let (_, export_mime) = export_format(&remote.mime_type);
         let mut request = if let Some(mime) = export_mime {
-            self.request(&format!("{API}/files/{}/export", remote.id))
+            self.request(&format!("{}/files/{}/export", self.api_url, remote.id))
                 .query(&[("mimeType", mime)])
         } else {
-            self.request(&format!("{API}/files/{}", remote.id))
+            self.request(&format!("{}/files/{}", self.api_url, remote.id))
                 .query(&[("alt", "media"), ("supportsAllDrives", "true")])
         };
         request = request.header(reqwest::header::ACCEPT, "*/*");
-        let response = request
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(|_| Error::IO)?;
+        let response = request.send().map_err(|error| {
+            eprintln!("drive: content request for {} failed: {error}", remote.id);
+            Error::IO
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            eprintln!("drive: content request for {} returned {status}", remote.id);
+            return Err(Error::IO);
+        }
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .and_then(etag_token);
+        if require_etag && etag.is_none() {
+            return Ok(None);
+        }
         if response
             .content_length()
             .is_some_and(|length| length > MAX_BUFFERED_FILE_SIZE)
@@ -720,30 +1046,65 @@ impl GoogleDrive {
         if u64::try_from(data.len()).unwrap_or(u64::MAX) > MAX_BUFFERED_FILE_SIZE {
             return Err(Error(27));
         }
-        cache_download(&self.cache, &remote.id, data)
+        Ok(Some(DownloadedFile { data, etag }))
+    }
+
+    fn note_content_change(&self, remote_id: &str) {
+        let modified_ns = now_ns();
+        for node in &self.nodes {
+            if node
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.id == remote_id)
+            {
+                node.generation.fetch_add(1, Ordering::Relaxed);
+                node.modified_ns.store(modified_ns, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_cached_size(&self, id: &str, size: usize) -> Result<()> {
+        let _write = self.writes.lock().map_err(|_| Error::IO)?;
+        if self.is_dirty(id)? {
+            return Ok(());
+        }
+        let matches = self
+            .cache
+            .lock()
+            .map_err(|_| Error::IO)?
+            .entries
+            .get(id)
+            .is_some_and(|entry| entry.data.len() == size);
+        if matches {
+            self.sizes
+                .lock()
+                .map_err(|_| Error::IO)?
+                .insert(id.to_owned(), u64::try_from(size).unwrap_or(u64::MAX));
+        }
+        Ok(())
     }
 
     fn upload(&self, remote: &RemoteFile, data: &[u8]) -> Result<()> {
         if u64::try_from(data.len()).unwrap_or(u64::MAX) > MAX_BUFFERED_FILE_SIZE {
             return Err(Error(27));
         }
-        let (current_version, etag) = self.remote_version(&remote.id)?;
-        let expected_version = self
-            .versions
-            .lock()
-            .map_err(|_| Error::IO)?
-            .get(&remote.id)
-            .cloned()
-            .unwrap_or_default();
-        if !version_matches(&expected_version, &current_version) {
+        let current = self.remote_metadata(&remote.id)?;
+        let etag = current.etag.ok_or(Error::IO)?;
+        let expected_version = {
+            let cache = self.cache.lock().map_err(|_| Error::IO)?;
+            cache
+                .entries
+                .get(&remote.id)
+                .and_then(|entry| entry.version.clone())
+                .or_else(|| cache.versions.get(&remote.id).cloned())
+                .unwrap_or_default()
+        };
+        if !version_matches(&expected_version, &current.version) {
             return Err(Error::STALE);
         }
         let response = self
             .client
-            .patch(format!(
-                "https://www.googleapis.com/upload/drive/v3/files/{}",
-                remote.id
-            ))
+            .patch(format!("{}/files/{}", self.upload_url, remote.id))
             .bearer_auth(&self.token)
             .query(&[
                 ("uploadType", "resumable"),
@@ -771,28 +1132,41 @@ impl GoogleDrive {
             .and_then(reqwest::blocking::Response::error_for_status)
             .and_then(reqwest::blocking::Response::json)
             .map_err(|_| Error::IO)?;
-        self.versions
-            .lock()
-            .map_err(|_| Error::IO)?
-            .insert(remote.id.clone(), updated.version);
+        self.cache.lock().map_err(|_| Error::IO)?.install_uploaded(
+            &remote.id,
+            updated.version,
+            data.to_vec(),
+        );
         Ok(())
     }
 
-    fn remote_version(&self, id: &str) -> Result<(String, String)> {
+    fn remote_metadata(&self, id: &str) -> Result<RemoteMetadata> {
         let response = self
-            .request(&format!("{API}/files/{id}"))
+            .request(&format!("{}/files/{id}", self.api_url))
             .query(&[("fields", "version"), ("supportsAllDrives", "true")])
             .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(|_| Error::IO)?;
+            .map_err(|error| {
+                eprintln!("drive: metadata request for {id} failed: {error}");
+                Error::IO
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            eprintln!("drive: metadata request for {id} returned {status}");
+            return Err(Error::IO);
+        }
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
-            .ok_or(Error::IO)?
-            .to_owned();
-        let version: FileVersion = response.json().map_err(|_| Error::IO)?;
-        Ok((version.version, etag))
+            .map(str::to_owned);
+        let version: FileVersion = response.json().map_err(|error| {
+            eprintln!("drive: metadata response for {id} was invalid: {error}");
+            Error::IO
+        })?;
+        Ok(RemoteMetadata {
+            version: version.version,
+            etag,
+        })
     }
 
     fn flush(&self, inode: u64) -> Result<()> {
@@ -817,8 +1191,9 @@ impl GoogleDrive {
             .cache
             .lock()
             .map_err(|_| Error::IO)?
+            .entries
             .get(&remote.id)
-            .cloned()
+            .map(|entry| entry.data.clone())
             .ok_or(Error::IO)?;
         self.upload(remote, &data)?;
         self.dirty.lock().map_err(|_| Error::IO)?.remove(&remote.id);
@@ -975,17 +1350,85 @@ fn names_equal(left: &[u8], right: &[u8]) -> bool {
     normalize(left) == normalize(right)
 }
 
-fn cache_download(
-    cache: &Mutex<HashMap<String, Vec<u8>>>,
-    id: &str,
-    downloaded: Vec<u8>,
-) -> Result<Vec<u8>> {
-    let mut cache = cache.lock().map_err(|_| Error::IO)?;
-    if let Some(current) = cache.get(id) {
-        return Ok(current.clone());
+fn download_with_retries<F>(mut attempt: F) -> Result<Vec<u8>>
+where
+    F: FnMut() -> Result<Option<Vec<u8>>>,
+{
+    for _ in 0..=MAX_DOWNLOAD_RETRIES {
+        if let Some(data) = attempt()? {
+            return Ok(data);
+        }
     }
-    cache.insert(id.to_owned(), downloaded.clone());
-    Ok(downloaded)
+    Err(Error::STALE)
+}
+
+fn cache_download(
+    cache: &Mutex<FileCache>,
+    dirty: &Mutex<HashSet<String>>,
+    id: &str,
+    cached: CachedFile,
+    epoch: u64,
+) -> Result<CacheDownload> {
+    let mut cache = cache.lock().map_err(|_| Error::IO)?;
+    if dirty.lock().map_err(|_| Error::IO)?.contains(id) {
+        return Ok(CacheDownload::Existing(
+            cache
+                .entries
+                .get(id)
+                .map(|entry| entry.data.clone())
+                .ok_or(Error::IO)?,
+        ));
+    }
+    if cache.epoch(id) != epoch {
+        return Ok(CacheDownload::Retry);
+    }
+    if let Some(current) = cache.entries.get(id) {
+        return if current.same_identity(&cached) {
+            Ok(CacheDownload::Existing(current.data.clone()))
+        } else {
+            Ok(CacheDownload::Retry)
+        };
+    }
+    cache.entries.insert(id.to_owned(), cached.clone());
+    // The version and bytes become visible under the same lock. An old
+    // response can never publish bytes under a newer version.
+    if let Some(version) = &cached.version {
+        cache.versions.insert(id.to_owned(), version.clone());
+    }
+    let changed = cache.changed_epochs.get(id) == Some(&epoch);
+    if changed {
+        cache.changed_epochs.remove(id);
+    }
+    Ok(CacheDownload::Installed {
+        data: cached.data,
+        changed,
+    })
+}
+
+fn bind_pre_content(metadata: RemoteMetadata, downloaded: DownloadedFile) -> Option<CachedFile> {
+    if let (Some(pre_content), Some(content)) = (&metadata.etag, &downloaded.etag) {
+        if etag_token(pre_content) != etag_token(content) {
+            return None;
+        }
+    }
+    Some(CachedFile {
+        version: Some(metadata.version),
+        etag: downloaded
+            .etag
+            .or_else(|| metadata.etag.as_deref().and_then(etag_token)),
+        data: downloaded.data,
+    })
+}
+
+fn etag_token(value: &str) -> Option<String> {
+    let value = value.trim();
+    let value = value.strip_prefix("W/").unwrap_or(value).trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value)
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn version_matches(expected: &str, current: &str) -> bool {
@@ -1043,9 +1486,9 @@ impl Filesystem for GoogleDrive {
             parent: node.parent,
             size,
             allocated_size: 0,
-            generation: 1,
+            generation: node.generation.load(Ordering::Relaxed),
             created_ns: 0,
-            modified_ns: 0,
+            modified_ns: node.modified_ns.load(Ordering::Relaxed),
             accessed_ns: 0,
             mode: if node.kind == FileType::Directory {
                 0o555
@@ -1062,6 +1505,12 @@ impl Filesystem for GoogleDrive {
     }
 
     fn lookup(&self, parent: u64, name: &[u8]) -> Result<(u64, FileType)> {
+        let parent_node = inode_index(parent)
+            .and_then(|index| self.nodes.get(index))
+            .ok_or(Error(2))?;
+        if parent_node.kind != FileType::Directory {
+            return Err(Error(20));
+        }
         self.children
             .get(&parent)
             .and_then(|children| {
@@ -1118,6 +1567,7 @@ impl Filesystem for GoogleDrive {
             .ok_or(Error(2))?;
         let remote = node.remote.as_ref().ok_or(Error(21))?;
         let data = self.download(remote)?;
+        self.record_cached_size(&remote.id, data.len())?;
         let start = usize::try_from(offset).map_err(|_| Error::INVALID)?;
         let Some(input) = data.get(start..) else {
             return Ok(0);
@@ -1136,12 +1586,15 @@ impl Filesystem for GoogleDrive {
             return Err(Error(30));
         }
         let remote = node.remote.as_ref().ok_or(Error(21))?;
+        if input.is_empty() {
+            return Ok(0);
+        }
         let start = usize::try_from(offset).map_err(|_| Error::INVALID)?;
         let end = start.checked_add(input.len()).ok_or(Error::INVALID)?;
         if u64::try_from(end).unwrap_or(u64::MAX) > MAX_BUFFERED_FILE_SIZE {
             return Err(Error(27));
         }
-        let mut data = self.download(remote)?;
+        let mut data = self.download_for_write(remote)?;
         if data.len() < end {
             data.resize(end, 0);
         }
@@ -1150,7 +1603,7 @@ impl Filesystem for GoogleDrive {
         self.cache
             .lock()
             .map_err(|_| Error::IO)?
-            .insert(remote.id.clone(), data);
+            .install_local(&remote.id, data);
         self.sizes
             .lock()
             .map_err(|_| Error::IO)?
@@ -1159,6 +1612,7 @@ impl Filesystem for GoogleDrive {
             .lock()
             .map_err(|_| Error::IO)?
             .insert(remote.id.clone());
+        self.note_content_change(&remote.id);
         Ok(input.len())
     }
 
@@ -1185,18 +1639,15 @@ impl Filesystem for GoogleDrive {
             return Err(Error(27));
         }
         let remote = node.remote.as_ref().ok_or(Error(21))?;
-        let mut data = self.download(remote)?;
+        let mut data = self.download_for_write(remote)?;
         data.resize(usize::try_from(size).map_err(|_| Error::INVALID)?, 0);
         self.upload(remote, &data)?;
-        self.cache
-            .lock()
-            .map_err(|_| Error::IO)?
-            .insert(remote.id.clone(), data);
         self.sizes
             .lock()
             .map_err(|_| Error::IO)?
             .insert(remote.id.clone(), size);
         self.dirty.lock().map_err(|_| Error::IO)?.remove(&remote.id);
+        self.note_content_change(&remote.id);
         self.metadata(inode)
     }
 
@@ -1226,7 +1677,7 @@ impl NetworkFilesystem for GoogleDrive {
         NetworkConfiguration {
             lazy: true,
             supports_local_files: false,
-            kernel_cache_policy: KernelCachePolicy::Read,
+            kernel_cache_policy: KernelCachePolicy::MetadataOnly,
         }
     }
     fn open_file(&self, inode: u64, writable: bool) -> Result<NetworkFile> {

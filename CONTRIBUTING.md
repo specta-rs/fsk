@@ -74,8 +74,9 @@ extension, not in the process that owns the backend.
 4. The Rust process decodes each request, calls the user's `Filesystem`
    implementation, and returns the response. The Swift `FSKVolume` maps the
    portable model onto `FSItem` and `FSVolume` APIs.
-5. Dropping `MountSession` unmounts with `diskutil`, stops the accept loop,
-   closes the socket, and drops outstanding local-file leases.
+5. Dropping `MountSession` attempts to unmount with `diskutil`, always stops
+   the accept loop, closes the socket, and drops outstanding local-file leases.
+   The path can remain mounted if `diskutil` fails.
 
 The extension is sandboxed and uses the `group.dev.specta.fsk` app group to
 reach the socket; it also carries `com.apple.developer.fskit.fsmodule`.
@@ -175,7 +176,7 @@ Signing & Capabilities, and run. Xcode launches the build product from its
 DerivedData directory; launching it once is enough for FSKit to register the
 embedded extension. To exercise the normal lifecycle path, copy the built
 `FSK.app` to `~/Library/Application Support/dev.specta.fsk/FSK.app`, or set
-[FSK_APP_PATH](#fsk_app_path) to any other location for the lifecycle helpers.
+[FSK_APP_PATH](#fsk_app_path) to another private, owner-only location for the lifecycle helpers.
 
 Launch `FSK.app` once, then enable the extension under **System Settings →
 General → Login Items & Extensions → File System Extensions**. Enabling the
@@ -259,10 +260,15 @@ changes the major later in the same connection is rejected the same way.
 
 Peers use the lower of the two minor versions. When an operation needs a newer
 revision, the app passes `minimumMinor` to the Swift connection pool so it fails
-with `protocolTooOld` instead of sending a frame an older SDK cannot decode. No
-operation currently requires more than minor 0, but the plumbing exists so the
-first minor-gated opcode does not need a protocol redesign. Never reuse an
-opcode number for a different purpose.
+with `protocolTooOld` instead of sending a frame an older SDK cannot decode.
+`ACK_LEASE` requires minor 2 and carries a little-endian `u64` lease ID with an
+empty success response. Swift must send it on the same connection that created
+the pending OPEN lease, after installing the lease, and keep that connection
+checked out until the ACK completes. An ACK from another connection returns
+`EINVAL` and leaves the lease pending. This ordering prevents ACK from racing
+creator-disconnect cleanup, so pending leases need no timeout. At negotiated
+minors 0 and 1, a successful OPEN response write remains the acknowledgement
+and no ACK is expected. Never reuse an opcode number for a different purpose.
 
 The embedded extension declares the protocol it implements in
 `FSKExtension/Info.plist` as `FSKProtocolMajor` and `FSKProtocolMinor`. The SDK
@@ -292,14 +298,19 @@ lifecycle helpers. It is mainly for development builds that should not replace
 the normal per-user installation.
 
 ```sh
-export FSK_APP_PATH="/abs/path/to/FSK.app"
+export FSK_APP_PATH="$HOME/Library/Application Support/dev.specta.fsk/Development/FSK.app"
 ```
 
 Rules:
 
 - The value must be an **absolute** path.
 - It must name the `.app` bundle itself, not the directory that contains it:
-  `/Applications/FSK.app`, not `/Applications`.
+  `$HOME/.../Development/FSK.app`, not its parent directory.
+- The destination parent must be private and owner-only. Do not use
+  `/Applications`, `/tmp`, or a shared directory. A machine-wide
+  `/Applications` installation requires a separate privileged installer and is
+  not supported by this helper's staging path. Permission-mode checks do not
+  enumerate POSIX ACLs, so the parent must also have restrictive ACLs.
 - `..` components are rejected. Trailing separators and `.` components are
   normalized.
 - An empty value is an error.

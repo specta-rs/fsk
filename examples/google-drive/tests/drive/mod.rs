@@ -1,9 +1,18 @@
 use super::*;
+use std::{
+    io::{BufRead as _, BufReader, Write as _},
+    net::{TcpListener, TcpStream},
+    sync::{Arc, atomic::AtomicBool, mpsc},
+    thread,
+    time::Duration,
+};
 
 fn filesystem() -> GoogleDrive {
     GoogleDrive {
         client: Client::new(),
         token: String::new(),
+        api_url: API.to_owned(),
+        upload_url: UPLOAD_API.to_owned(),
         nodes: vec![Node {
             parent: ROOT_INODE,
             name: Vec::new(),
@@ -11,13 +20,14 @@ fn filesystem() -> GoogleDrive {
             size: 0,
             remote: None,
             writable: false,
+            generation: AtomicU64::new(1),
+            modified_ns: AtomicU64::new(0),
         }],
         children: HashMap::new(),
-        cache: Mutex::new(HashMap::new()),
+        cache: Mutex::new(FileCache::default()),
         sizes: Mutex::new(HashMap::new()),
         writes: Mutex::new(()),
         dirty: Mutex::new(HashSet::new()),
-        versions: Mutex::new(HashMap::new()),
         total_bytes: 0,
         free_bytes: 0,
     }
@@ -80,6 +90,371 @@ fn file(mime_type: &str, can_modify_content: bool) -> DriveFile {
         resolved_target: None,
         version: "1".to_owned(),
     }
+}
+
+fn offline_client() -> Client {
+    Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:9").expect("offline proxy"))
+        .timeout(std::time::Duration::from_millis(100))
+        .build()
+        .expect("offline client")
+}
+
+fn seed_cache(filesystem: &GoogleDrive, id: &str, version: &str, data: &[u8]) {
+    let mut cache = filesystem.cache.lock().expect("cache");
+    cache.entries.insert(
+        id.to_owned(),
+        CachedFile {
+            version: Some(version.to_owned()),
+            etag: None,
+            data: data.to_vec(),
+        },
+    );
+    cache.versions.insert(id.to_owned(), version.to_owned());
+}
+
+fn cached_bytes(cache: &FileCache, id: &str) -> Option<Vec<u8>> {
+    cache.entries.get(id).map(|entry| entry.data.clone())
+}
+
+fn cached_version<'a>(cache: &'a FileCache, id: &str) -> Option<&'a str> {
+    cache
+        .entries
+        .get(id)
+        .and_then(|entry| entry.version.as_deref())
+}
+
+fn cached_etag<'a>(cache: &'a FileCache, id: &str) -> Option<&'a str> {
+    cache
+        .entries
+        .get(id)
+        .and_then(|entry| entry.etag.as_deref())
+}
+
+struct FakeRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl FakeRequest {
+    fn path(&self) -> &str {
+        self.target.split('?').next().unwrap_or_default()
+    }
+
+    fn query(&self, name: &str) -> Option<String> {
+        self.target.split_once('?')?.1.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| value.to_owned())
+        })
+    }
+}
+
+struct FakeResponse {
+    status: &'static str,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+impl FakeResponse {
+    fn json(body: String) -> Self {
+        Self {
+            status: "200 OK",
+            headers: vec![("Content-Type", "application/json".to_owned())],
+            body: body.into_bytes(),
+        }
+    }
+
+    fn bytes(body: &[u8]) -> Self {
+        Self {
+            status: "200 OK",
+            headers: vec![("Content-Type", "text/plain".to_owned())],
+            body: body.to_vec(),
+        }
+    }
+
+    fn with_header(mut self, name: &'static str, value: String) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+}
+
+fn fake_content_response(version: &str, include_etag: bool) -> FakeResponse {
+    let response = FakeResponse::bytes(format!("v{version}").as_bytes());
+    if include_etag {
+        response.with_header("ETag", format!("\"etag-{version}\""))
+    } else {
+        response
+    }
+}
+
+struct FakeServer {
+    base_url: String,
+    address: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl FakeServer {
+    fn new<F>(handler: F) -> Self
+    where
+        F: Fn(FakeRequest) -> FakeResponse + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake Drive server");
+        let address = listener.local_addr().expect("fake Drive server address");
+        listener
+            .set_nonblocking(true)
+            .expect("make fake Drive listener nonblocking");
+        let handler = Arc::new(handler);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let handler = Arc::clone(&handler);
+                        thread::spawn(move || {
+                            let mut stream = stream;
+                            stream
+                                .set_nonblocking(false)
+                                .expect("make fake Drive connection blocking");
+                            if let Ok(request) = read_fake_request(&mut stream) {
+                                let response = handler(request);
+                                let _ = write_fake_response(&mut stream, &response);
+                            }
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::park_timeout(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://{address}"),
+            address,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.address);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn read_fake_request(stream: &mut TcpStream) -> io::Result<FakeRequest> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let target = parts.next().unwrap_or_default().to_owned();
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+    let length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0_u8; length];
+    reader.read_exact(&mut body)?;
+    Ok(FakeRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+fn write_fake_response(stream: &mut TcpStream, response: &FakeResponse) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        response.body.len()
+    )?;
+    for (name, value) in &response.headers {
+        write!(stream, "{name}: {value}\r\n")?;
+    }
+    write!(stream, "\r\n")?;
+    stream.write_all(&response.body)
+}
+
+struct FakeDriveState {
+    version: String,
+    content_etag: bool,
+    metadata_etag: bool,
+    metadata_gets: usize,
+    content_requests: usize,
+    content_gets: HashMap<String, usize>,
+    content_version_overrides: HashMap<usize, String>,
+    export_gets: usize,
+    upload_starts: usize,
+    upload_if_match: Vec<Option<String>>,
+    uploads: Vec<Vec<u8>>,
+}
+
+struct FakeDriveServer {
+    server: FakeServer,
+    state: Arc<Mutex<FakeDriveState>>,
+    old_started: mpsc::Receiver<()>,
+    release_old: mpsc::Sender<()>,
+}
+
+impl FakeDriveServer {
+    fn new(block_old_response: bool) -> Self {
+        let state = Arc::new(Mutex::new(FakeDriveState {
+            version: "1".to_owned(),
+            content_etag: true,
+            metadata_etag: true,
+            metadata_gets: 0,
+            content_requests: 0,
+            content_gets: HashMap::new(),
+            content_version_overrides: HashMap::new(),
+            export_gets: 0,
+            upload_starts: 0,
+            upload_if_match: Vec::new(),
+            uploads: Vec::new(),
+        }));
+        let (old_started_tx, old_started_rx) = mpsc::channel();
+        let (release_old_tx, release_old_rx) = mpsc::channel();
+        let release_old = Arc::new(Mutex::new(release_old_rx));
+        let handler_state = Arc::clone(&state);
+        let handler = move |request: FakeRequest| {
+            if request.path() == "/drive/v3/files/id" && request.query("alt").is_none() {
+                let mut state = handler_state.lock().expect("fake Drive state");
+                state.metadata_gets += 1;
+                let version = state.version.clone();
+                let response =
+                    FakeResponse::json(serde_json::json!({ "version": version }).to_string());
+                return if state.metadata_etag {
+                    response.with_header("ETag", format!("\"etag-{version}\""))
+                } else {
+                    response
+                };
+            }
+            if request.path() == "/drive/v3/files/id"
+                && request.query("alt").as_deref() == Some("media")
+            {
+                let (version, count, include_etag) = {
+                    let mut state = handler_state.lock().expect("fake Drive state");
+                    state.content_requests += 1;
+                    let version_override = state
+                        .content_version_overrides
+                        .get(&state.content_requests)
+                        .cloned();
+                    if let Some(version) = version_override {
+                        state.version = version;
+                    }
+                    let version = state.version.clone();
+                    let count = state.content_gets.entry(version.clone()).or_default();
+                    *count += 1;
+                    (version, *count, state.content_etag)
+                };
+                if block_old_response && version == "1" && count == 1 {
+                    let _ = old_started_tx.send(());
+                    let _ = release_old
+                        .lock()
+                        .expect("old response release")
+                        .recv_timeout(Duration::from_secs(10));
+                }
+                return fake_content_response(&version, include_etag);
+            }
+            if request.path() == "/drive/v3/files/id/export" {
+                let mut state = handler_state.lock().expect("fake Drive state");
+                state.export_gets += 1;
+                return fake_content_response(&state.version, state.content_etag);
+            }
+            if request.method == "PATCH" && request.path() == "/upload/drive/v3/files/id" {
+                let if_match = request.headers.get("if-match").cloned();
+                let mut state = handler_state.lock().expect("fake Drive state");
+                state.upload_starts += 1;
+                state.upload_if_match.push(if_match);
+                let host = request
+                    .headers
+                    .get("host")
+                    .cloned()
+                    .unwrap_or_else(|| "127.0.0.1".to_owned());
+                return FakeResponse {
+                    status: "200 OK",
+                    headers: vec![],
+                    body: Vec::new(),
+                }
+                .with_header("Location", format!("http://{host}/upload/drive/v3/session"));
+            }
+            if request.method == "PUT" && request.path() == "/upload/drive/v3/session" {
+                let mut state = handler_state.lock().expect("fake Drive state");
+                state.uploads.push(request.body);
+                state.version = "3".to_owned();
+                return FakeResponse::json(serde_json::json!({ "version": "3" }).to_string());
+            }
+            FakeResponse {
+                status: "404 Not Found",
+                headers: vec![],
+                body: b"not found".to_vec(),
+            }
+        };
+        let server = FakeServer::new(handler);
+        Self {
+            server,
+            state,
+            old_started: old_started_rx,
+            release_old: release_old_tx,
+        }
+    }
+
+    fn wait_for_old_request(&self) {
+        self.old_started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old content request should start");
+    }
+
+    fn release_old_request(&self) {
+        self.release_old
+            .send(())
+            .expect("release old content request");
+    }
+}
+
+fn fake_filesystem(server: &FakeDriveServer) -> GoogleDrive {
+    let mut filesystem = filesystem();
+    filesystem.client = Client::builder()
+        .no_proxy()
+        .build()
+        .expect("fake Drive client");
+    filesystem.api_url = format!("{}/drive/v3", server.server.base_url());
+    filesystem.upload_url = format!("{}/upload/drive/v3", server.server.base_url());
+    filesystem
+}
+
+fn add_listed_file(filesystem: &mut GoogleDrive, writable: bool) -> u64 {
+    let mut listed = file("text/plain", writable);
+    listed.version = "1".to_owned();
+    filesystem.add_drive_file(ROOT_INODE, &listed)
 }
 
 #[test]
@@ -840,16 +1215,18 @@ fn writes_buffer_by_remote_id_until_close() {
         }),
         true,
     );
+    seed_cache(&filesystem, "id", "1", b"abc");
+    // Model the second write after the first write has already buffered data.
     filesystem
-        .cache
+        .dirty
         .lock()
-        .expect("cache")
-        .insert("id".to_owned(), b"abc".to_vec());
+        .expect("dirty")
+        .insert("id".to_owned());
 
     assert_eq!(filesystem.write(inode, 1, b"XY"), Ok(2));
     assert_eq!(
-        filesystem.cache.lock().expect("cache").get("id"),
-        Some(&b"aXY".to_vec())
+        cached_bytes(&filesystem.cache.lock().expect("cache"), "id"),
+        Some(b"aXY".to_vec())
     );
     assert!(filesystem.dirty.lock().expect("dirty").contains("id"));
 
@@ -876,18 +1253,678 @@ fn writes_buffer_by_remote_id_until_close() {
 }
 
 #[test]
-fn completed_download_does_not_replace_concurrent_cached_write() {
-    let cache = Mutex::new(HashMap::from([(
-        "id".to_owned(),
-        b"new dirty data".to_vec(),
-    )]));
-    let selected =
-        cache_download(&cache, "id", b"stale download".to_vec()).expect("select cached data");
-    assert_eq!(selected, b"new dirty data");
+fn remote_reads_do_not_request_unsafe_kernel_read_caching() {
+    let filesystem = filesystem();
+
     assert_eq!(
-        cache.lock().expect("cache").get("id"),
-        Some(&b"new dirty data".to_vec())
+        filesystem.network_configuration().kernel_cache_policy,
+        KernelCachePolicy::MetadataOnly
     );
+}
+
+#[test]
+fn changed_remote_version_does_not_reuse_old_cached_bytes() {
+    let server = FakeDriveServer::new(false);
+    server.state.lock().expect("fake Drive state").version = "2".to_owned();
+    let mut filesystem = fake_filesystem(&server);
+    let inode = add_listed_file(&mut filesystem, false);
+    assert_eq!(
+        filesystem
+            .cache
+            .lock()
+            .expect("cache")
+            .versions
+            .get("id")
+            .map(String::as_str),
+        Some("1"),
+        "the listing should start with version 1"
+    );
+
+    let mut first = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut first), Ok(2));
+    assert_eq!(&first, b"v2");
+    let after_first = filesystem
+        .metadata(inode)
+        .expect("metadata after first read");
+    assert_eq!(
+        cached_version(&filesystem.cache.lock().expect("cache"), "id"),
+        None
+    );
+    assert_eq!(
+        cached_etag(&filesystem.cache.lock().expect("cache"), "id"),
+        Some("etag-2")
+    );
+    assert_eq!(
+        server.state.lock().expect("fake Drive state").metadata_gets,
+        0
+    );
+
+    let mut second = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut second), Ok(2));
+    assert_eq!(&second, b"v2");
+    let after_second = filesystem
+        .metadata(inode)
+        .expect("metadata after second read");
+    assert_eq!(after_second.modified_ns, after_first.modified_ns);
+    assert_eq!(
+        cached_version(&filesystem.cache.lock().expect("cache"), "id"),
+        Some("2")
+    );
+
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.metadata_gets, 1);
+    assert_eq!(state.content_gets.get("2"), Some(&1));
+}
+
+#[test]
+fn cache_miss_fallback_and_read_revalidation_do_not_require_etag() {
+    let server = FakeDriveServer::new(false);
+    server.state.lock().expect("fake Drive state").version = "2".to_owned();
+    {
+        let mut state = server.state.lock().expect("fake Drive state");
+        state.content_etag = false;
+        state.metadata_etag = false;
+    }
+    let mut filesystem = fake_filesystem(&server);
+    let inode = add_listed_file(&mut filesystem, false);
+
+    let mut output = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    assert_eq!(&output, b"v2");
+    let after_first = filesystem
+        .metadata(inode)
+        .expect("metadata after first read");
+
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    let after_second = filesystem
+        .metadata(inode)
+        .expect("metadata after second read");
+    assert_eq!(after_second.modified_ns, after_first.modified_ns);
+
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.metadata_gets, 2);
+    assert_eq!(state.content_gets.get("2"), Some(&2));
+}
+
+#[test]
+fn missing_content_etag_uses_pre_content_metadata_and_refreshes_stale_bytes() {
+    let server = FakeDriveServer::new(false);
+    {
+        let mut state = server.state.lock().expect("fake Drive state");
+        state.content_etag = false;
+        state.metadata_etag = false;
+        state.content_version_overrides.insert(2, "2".to_owned());
+    }
+    let mut filesystem = fake_filesystem(&server);
+    let inode = add_listed_file(&mut filesystem, false);
+
+    let mut output = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    assert_eq!(&output, b"v2");
+    assert_eq!(
+        cached_version(&filesystem.cache.lock().expect("cache"), "id"),
+        Some("1"),
+        "the bytes should be bound to metadata fetched before the second content request"
+    );
+
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    assert_eq!(&output, b"v2");
+    assert_eq!(
+        cached_version(&filesystem.cache.lock().expect("cache"), "id"),
+        Some("2")
+    );
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.metadata_gets, 2);
+    assert_eq!(state.content_requests, 3);
+    assert_eq!(state.content_gets.get("1"), Some(&1));
+    assert_eq!(state.content_gets.get("2"), Some(&2));
+}
+
+#[test]
+fn unchanged_version_with_different_etag_refreshes_content() {
+    let server = FakeDriveServer::new(false);
+    let mut filesystem = fake_filesystem(&server);
+    let inode = add_listed_file(&mut filesystem, false);
+    seed_cache(&filesystem, "id", "1", b"old");
+    filesystem
+        .cache
+        .lock()
+        .expect("cache")
+        .entries
+        .get_mut("id")
+        .expect("seeded cache entry")
+        .etag = Some("etag-old".to_owned());
+
+    let mut output = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    assert_eq!(&output, b"v1");
+    let cache = filesystem.cache.lock().expect("cache");
+    assert_eq!(cached_etag(&cache, "id"), Some("etag-1"));
+    drop(cache);
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.metadata_gets, 1);
+    assert_eq!(state.content_gets.get("1"), Some(&1));
+}
+
+#[test]
+fn missing_metadata_etag_does_not_match_a_content_etag_to_a_version() {
+    let server = FakeDriveServer::new(false);
+    server.state.lock().expect("fake Drive state").metadata_etag = false;
+    let mut filesystem = fake_filesystem(&server);
+    let inode = add_listed_file(&mut filesystem, false);
+
+    let mut output = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    assert_eq!(
+        cached_version(&filesystem.cache.lock().expect("cache"), "id"),
+        None
+    );
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    assert_eq!(
+        cached_version(&filesystem.cache.lock().expect("cache"), "id"),
+        Some("1")
+    );
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.metadata_gets, 2);
+    assert_eq!(state.content_gets.get("1"), Some(&2));
+}
+
+#[test]
+fn hydrate_exports_deduplicates_aliases_without_metadata() {
+    let server = FakeDriveServer::new(false);
+    server.state.lock().expect("fake Drive state").version = "2".to_owned();
+    let mut filesystem = fake_filesystem(&server);
+    let mut document = file("application/vnd.google-apps.document", false);
+    document.name = "Document".to_owned();
+    let first = filesystem.add_drive_file(ROOT_INODE, &document);
+    document.name = "Alias".to_owned();
+    let second = filesystem.add_drive_file(ROOT_INODE, &document);
+
+    filesystem.hydrate_exports();
+
+    assert_eq!(
+        filesystem.metadata(first).expect("document metadata").size,
+        2
+    );
+    assert_eq!(filesystem.metadata(second).expect("alias metadata").size, 2);
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.metadata_gets, 0);
+    assert_eq!(state.export_gets, 1);
+}
+
+#[test]
+fn hydrate_exports_without_etag_uses_one_pre_content_metadata_request() {
+    let server = FakeDriveServer::new(false);
+    {
+        let mut state = server.state.lock().expect("fake Drive state");
+        state.version = "2".to_owned();
+        state.content_etag = false;
+        state.metadata_etag = false;
+    }
+    let mut filesystem = fake_filesystem(&server);
+    let mut document = file("application/vnd.google-apps.document", false);
+    document.name = "Document".to_owned();
+    let first = filesystem.add_drive_file(ROOT_INODE, &document);
+    document.name = "Alias".to_owned();
+    let second = filesystem.add_drive_file(ROOT_INODE, &document);
+
+    filesystem.hydrate_exports();
+
+    assert_eq!(
+        filesystem.metadata(first).expect("document metadata").size,
+        2
+    );
+    assert_eq!(filesystem.metadata(second).expect("alias metadata").size, 2);
+    assert_eq!(
+        cached_version(&filesystem.cache.lock().expect("cache"), "id"),
+        Some("2")
+    );
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.metadata_gets, 1);
+    assert_eq!(state.export_gets, 2);
+    assert_eq!(state.content_requests, 0);
+}
+
+#[test]
+fn clean_cached_write_revalidates_before_buffering() {
+    let server = FakeDriveServer::new(false);
+    server.state.lock().expect("fake Drive state").version = "2".to_owned();
+    let mut filesystem = fake_filesystem(&server);
+    let inode = add_listed_file(&mut filesystem, true);
+    let mut output = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    assert_eq!(&output, b"v2");
+    let before = filesystem.metadata(inode).expect("metadata before write");
+
+    server.state.lock().expect("fake Drive state").version = "3".to_owned();
+    assert_eq!(filesystem.write(inode, 0, b"X"), Ok(1));
+
+    let cache = filesystem.cache.lock().expect("cache");
+    assert_eq!(cached_bytes(&cache, "id"), Some(b"X3".to_vec()));
+    assert_eq!(cached_version(&cache, "id"), Some("3"));
+    drop(cache);
+    assert!(filesystem.dirty.lock().expect("dirty").contains("id"));
+    let after = filesystem.metadata(inode).expect("metadata after write");
+    assert!(after.modified_ns > before.modified_ns);
+
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.metadata_gets, 1);
+    assert_eq!(state.content_gets.get("2"), Some(&1));
+    assert_eq!(state.content_gets.get("3"), Some(&1));
+}
+
+#[test]
+fn matching_etag_updates_upload_version_without_another_content_get() {
+    let server = FakeDriveServer::new(false);
+    server.state.lock().expect("fake Drive state").version = "2".to_owned();
+    let mut filesystem = fake_filesystem(&server);
+    let inode = add_listed_file(&mut filesystem, true);
+    let mut output = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    assert_eq!(&output, b"v2");
+
+    assert_eq!(filesystem.write(inode, 0, b"X"), Ok(1));
+    assert_eq!(filesystem.synchronize(), Ok(()));
+
+    let cache = filesystem.cache.lock().expect("cache");
+    assert_eq!(cached_bytes(&cache, "id"), Some(b"X2".to_vec()));
+    assert_eq!(cached_version(&cache, "id"), Some("3"));
+    drop(cache);
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.metadata_gets, 2);
+    assert_eq!(state.content_gets.get("2"), Some(&1));
+    assert_eq!(state.uploads, vec![b"X2".to_vec()]);
+    assert_eq!(state.upload_if_match, vec![Some("\"etag-2\"".to_owned())]);
+}
+
+#[test]
+fn upload_still_requires_an_etag() {
+    let server = FakeDriveServer::new(false);
+    server.state.lock().expect("fake Drive state").metadata_etag = false;
+    let mut filesystem = fake_filesystem(&server);
+    add_listed_file(&mut filesystem, true);
+    seed_cache(&filesystem, "id", "1", b"abc");
+    filesystem
+        .dirty
+        .lock()
+        .expect("dirty")
+        .insert("id".to_owned());
+
+    assert_eq!(filesystem.synchronize(), Err(Error::IO));
+    assert_eq!(
+        server.state.lock().expect("fake Drive state").upload_starts,
+        0
+    );
+}
+
+#[test]
+fn concurrent_cache_misses_never_return_older_content() {
+    let server = FakeDriveServer::new(true);
+    let mut filesystem = fake_filesystem(&server);
+    let inode = add_listed_file(&mut filesystem, false);
+    let filesystem = Arc::new(filesystem);
+    let old_filesystem = Arc::clone(&filesystem);
+    let old_read = thread::spawn(move || {
+        let mut output = [0_u8; 2];
+        (old_filesystem.read(inode, 0, &mut output), output)
+    });
+    server.wait_for_old_request();
+
+    server.state.lock().expect("fake Drive state").version = "2".to_owned();
+    let mut newer = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut newer), Ok(2));
+    assert_eq!(&newer, b"v2");
+
+    server.release_old_request();
+    let (old_result, old_output) = old_read.join().expect("old read thread");
+    assert_eq!(old_result, Ok(2));
+    assert_eq!(&old_output, b"v2");
+    let cache = filesystem.cache.lock().expect("cache");
+    assert_eq!(cached_bytes(&cache, "id"), Some(b"v2".to_vec()));
+    assert_eq!(cached_etag(&cache, "id"), Some("etag-2"));
+    drop(cache);
+    let state = server.state.lock().expect("fake Drive state");
+    assert_eq!(state.content_gets.get("1"), Some(&1));
+    assert_eq!(state.content_gets.get("2"), Some(&1));
+    assert_eq!(state.metadata_gets, 1);
+}
+
+#[test]
+fn stale_in_flight_download_cannot_replace_newer_bytes_or_upload_old_data() {
+    let server = FakeDriveServer::new(true);
+    let mut filesystem = fake_filesystem(&server);
+    let inode = add_listed_file(&mut filesystem, true);
+    let filesystem = Arc::new(filesystem);
+    let old_filesystem = Arc::clone(&filesystem);
+    let old_read = thread::spawn(move || {
+        let mut output = [0_u8; 2];
+        (old_filesystem.read(inode, 0, &mut output), output)
+    });
+    server.wait_for_old_request();
+
+    // Let a second v1 request finish so the old request is followed by a clean
+    // cache entry that can be invalidated when the server advances to v2.
+    let mut output = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut output), Ok(2));
+    assert_eq!(&output, b"v1");
+    server.state.lock().expect("fake Drive state").version = "2".to_owned();
+
+    let mut newer = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut newer), Ok(2));
+    assert_eq!(&newer, b"v2");
+    let modified_ns = filesystem
+        .metadata(inode)
+        .expect("metadata after v2")
+        .modified_ns;
+
+    server.release_old_request();
+    let (old_result, old_output) = old_read.join().expect("old read thread");
+    assert_eq!(old_result, Ok(2));
+    assert_eq!(
+        &old_output, b"v2",
+        "the old read must not return stale bytes"
+    );
+    assert_eq!(
+        filesystem
+            .metadata(inode)
+            .expect("metadata after old read")
+            .modified_ns,
+        modified_ns
+    );
+    {
+        let cache = filesystem.cache.lock().expect("cache");
+        assert_eq!(cached_bytes(&cache, "id"), Some(b"v2".to_vec()));
+        assert_eq!(cached_version(&cache, "id"), Some("2"));
+        assert_eq!(cache.versions.get("id").map(String::as_str), Some("2"));
+    }
+
+    let mut repeated = [0_u8; 2];
+    assert_eq!(filesystem.read(inode, 0, &mut repeated), Ok(2));
+    assert_eq!(&repeated, b"v2");
+    assert_eq!(
+        filesystem
+            .metadata(inode)
+            .expect("metadata after repeated read")
+            .modified_ns,
+        modified_ns
+    );
+    {
+        let state = server.state.lock().expect("fake Drive state");
+        assert_eq!(state.content_gets.get("1"), Some(&2));
+        assert_eq!(state.content_gets.get("2"), Some(&1));
+    }
+
+    assert_eq!(filesystem.write(inode, 0, b"X"), Ok(1));
+    assert_eq!(filesystem.synchronize(), Ok(()));
+    {
+        let state = server.state.lock().expect("fake Drive state");
+        assert_eq!(state.upload_starts, 1);
+        assert_eq!(state.uploads, vec![b"X2".to_vec()]);
+    }
+    let cache = filesystem.cache.lock().expect("cache");
+    assert_eq!(cached_bytes(&cache, "id"), Some(b"X2".to_vec()));
+    assert_eq!(cached_version(&cache, "id"), Some("3"));
+}
+
+#[test]
+fn transient_export_failure_does_not_silently_remove_document() {
+    let mut filesystem = filesystem();
+    filesystem.client = offline_client();
+    let inode = filesystem.add_node(
+        ROOT_INODE,
+        "Document.docx",
+        FileType::File,
+        0,
+        Some(RemoteFile {
+            id: "doc".to_owned(),
+            mime_type: "application/vnd.google-apps.document".to_owned(),
+        }),
+        false,
+    );
+
+    filesystem.hydrate_exports();
+
+    assert_eq!(
+        filesystem.lookup(ROOT_INODE, b"Document.docx"),
+        Ok((inode, FileType::File)),
+        "a transient export error must not make the document disappear"
+    );
+}
+
+#[test]
+fn lookup_below_a_file_returns_not_a_directory() {
+    let mut filesystem = filesystem();
+    let inode = filesystem.add_node(ROOT_INODE, "file", FileType::File, 0, None, false);
+
+    assert_eq!(filesystem.lookup(inode, b"child"), Err(Error(20)));
+}
+
+#[test]
+fn zero_length_write_beyond_the_buffer_limit_is_a_no_op() {
+    let mut filesystem = filesystem();
+    let inode = filesystem.add_node(
+        ROOT_INODE,
+        "file",
+        FileType::File,
+        3,
+        Some(RemoteFile {
+            id: "id".to_owned(),
+            mime_type: "text/plain".to_owned(),
+        }),
+        true,
+    );
+    seed_cache(&filesystem, "id", "1", b"abc");
+    filesystem
+        .dirty
+        .lock()
+        .expect("dirty")
+        .insert("id".to_owned());
+
+    assert_eq!(
+        filesystem.write(inode, MAX_BUFFERED_FILE_SIZE + 1, &[]),
+        Ok(0)
+    );
+    assert_eq!(
+        cached_bytes(&filesystem.cache.lock().expect("cache"), "id"),
+        Some(b"abc".to_vec())
+    );
+}
+
+#[test]
+fn writes_update_mtime_for_every_remote_alias() {
+    let mut filesystem = filesystem();
+    let remote = RemoteFile {
+        id: "id".to_owned(),
+        mime_type: "text/plain".to_owned(),
+    };
+    let first = filesystem.add_node(
+        ROOT_INODE,
+        "first",
+        FileType::File,
+        3,
+        Some(remote.clone()),
+        true,
+    );
+    let second = filesystem.add_node(ROOT_INODE, "second", FileType::File, 3, Some(remote), true);
+    seed_cache(&filesystem, "id", "1", b"abc");
+    filesystem
+        .dirty
+        .lock()
+        .expect("dirty")
+        .insert("id".to_owned());
+    let before = filesystem.metadata(first).expect("metadata before");
+
+    assert_eq!(filesystem.write(first, 0, b"z"), Ok(1));
+
+    for inode in [first, second] {
+        let after = filesystem.metadata(inode).expect("metadata after write");
+        assert!(
+            after.modified_ns > before.modified_ns,
+            "mtime did not advance for inode {inode}"
+        );
+    }
+}
+
+#[test]
+fn completed_download_does_not_replace_concurrent_cached_write() {
+    let cache = Mutex::new(FileCache {
+        entries: HashMap::from([(
+            "id".to_owned(),
+            CachedFile {
+                version: Some("1".to_owned()),
+                etag: None,
+                data: b"new dirty data".to_vec(),
+            },
+        )]),
+        ..FileCache::default()
+    });
+    let dirty = Mutex::new(HashSet::from(["id".to_owned()]));
+    let selected = cache_download(
+        &cache,
+        &dirty,
+        "id",
+        CachedFile {
+            version: Some("2".to_owned()),
+            etag: Some("etag-2".to_owned()),
+            data: b"stale download".to_vec(),
+        },
+        0,
+    )
+    .expect("select cached data");
+    assert_eq!(
+        selected,
+        CacheDownload::Existing(b"new dirty data".to_vec())
+    );
+    assert_eq!(
+        cached_bytes(&cache.lock().expect("cache"), "id"),
+        Some(b"new dirty data".to_vec())
+    );
+}
+
+#[test]
+fn clean_old_version_download_cannot_replace_newer_cache() {
+    let cache = Mutex::new(FileCache {
+        entries: HashMap::from([(
+            "id".to_owned(),
+            CachedFile {
+                version: Some("2".to_owned()),
+                etag: None,
+                data: b"new".to_vec(),
+            },
+        )]),
+        versions: HashMap::from([("id".to_owned(), "2".to_owned())]),
+        ..FileCache::default()
+    });
+    let dirty = Mutex::new(HashSet::new());
+
+    let selected = cache_download(
+        &cache,
+        &dirty,
+        "id",
+        CachedFile {
+            version: Some("1".to_owned()),
+            etag: None,
+            data: b"old".to_vec(),
+        },
+        0,
+    )
+    .expect("reject old clean download");
+
+    assert_eq!(selected, CacheDownload::Retry);
+    let cache = cache.lock().expect("cache");
+    assert_eq!(cached_bytes(&cache, "id"), Some(b"new".to_vec()));
+    assert_eq!(cached_version(&cache, "id"), Some("2"));
+    assert_eq!(cache.versions.get("id").map(String::as_str), Some("2"));
+}
+
+#[test]
+fn same_version_different_etag_cannot_reuse_cached_bytes() {
+    let cache = Mutex::new(FileCache {
+        entries: HashMap::from([(
+            "id".to_owned(),
+            CachedFile {
+                version: Some("1".to_owned()),
+                etag: Some("etag-old".to_owned()),
+                data: b"old".to_vec(),
+            },
+        )]),
+        versions: HashMap::from([("id".to_owned(), "1".to_owned())]),
+        ..FileCache::default()
+    });
+    let dirty = Mutex::new(HashSet::new());
+
+    let selected = cache_download(
+        &cache,
+        &dirty,
+        "id",
+        CachedFile {
+            version: Some("1".to_owned()),
+            etag: Some("etag-new".to_owned()),
+            data: b"new".to_vec(),
+        },
+        0,
+    )
+    .expect("compare content identities");
+
+    assert_eq!(selected, CacheDownload::Retry);
+    let cache = cache.lock().expect("cache");
+    assert_eq!(cached_bytes(&cache, "id"), Some(b"old".to_vec()));
+    assert_eq!(cached_etag(&cache, "id"), Some("etag-old"));
+}
+
+#[test]
+fn invalidated_epoch_rejects_completed_download() {
+    let cache = Mutex::new(FileCache {
+        versions: HashMap::from([("id".to_owned(), "1".to_owned())]),
+        epochs: HashMap::from([("id".to_owned(), 1)]),
+        ..FileCache::default()
+    });
+    let dirty = Mutex::new(HashSet::new());
+
+    let selected = cache_download(
+        &cache,
+        &dirty,
+        "id",
+        CachedFile {
+            version: Some("1".to_owned()),
+            etag: None,
+            data: b"old".to_vec(),
+        },
+        0,
+    )
+    .expect("reject download from an invalidated epoch");
+
+    assert_eq!(selected, CacheDownload::Retry);
+    let cache = cache.lock().expect("cache");
+    assert_eq!(cached_bytes(&cache, "id"), None);
+    assert_eq!(cache.versions.get("id").map(String::as_str), Some("1"));
+    assert_eq!(cache.epoch("id"), 1);
+}
+
+#[test]
+fn download_retry_budget_exhaustion_returns_stale() {
+    let cache = Mutex::new(FileCache {
+        epochs: HashMap::from([("id".to_owned(), 1)]),
+        ..FileCache::default()
+    });
+    let dirty = Mutex::new(HashSet::new());
+    let candidate = CachedFile {
+        version: Some("1".to_owned()),
+        etag: None,
+        data: b"old".to_vec(),
+    };
+    let mut attempts = 0;
+
+    let result = download_with_retries(|| {
+        attempts += 1;
+        let selected = cache_download(&cache, &dirty, "id", candidate.clone(), 0)?;
+        assert_eq!(selected, CacheDownload::Retry);
+        Ok(None)
+    });
+
+    assert_eq!(result, Err(Error::STALE));
+    assert_eq!(attempts, MAX_DOWNLOAD_RETRIES + 1);
 }
 
 #[test]

@@ -6,9 +6,12 @@ private let ipcMagic: UInt32 = 0x4653_4249
 // Keep these in sync with `PROTOCOL_MAJOR` and `PROTOCOL_MINOR` in
 // `fsk/macos/rust/ipc.rs`; the Rust tests check the declaration text.
 let ipcProtocolMajor: UInt16 = 1
-let ipcProtocolMinor: UInt16 = 1
+let ipcProtocolMinor: UInt16 = 2
 private let ipcHeaderLength = 24
 private let ipcMaximumFrame = 16 * 1024 * 1024
+// Two UInt64s, one UInt32, one UInt16, and one UInt8 on the wire.
+private let ipcDirectoryEntryWireSize = 23
+let fskDirectoryCookieBias: UInt64 = 2
 
 private enum IPCOperation: UInt16 {
     case hello = 0
@@ -28,6 +31,7 @@ private enum IPCOperation: UInt16 {
     case sync = 14
     case open = 15
     case close = 16
+    case acknowledgeLease = 17
 }
 
 enum RustBackendError: Error, Equatable, CustomStringConvertible {
@@ -53,11 +57,6 @@ enum RustBackendError: Error, Equatable, CustomStringConvertible {
         case .invalidResource: EINVAL
         case .invalidProtocol, .protocolMismatch, .protocolTooOld: EPROTO
         }
-    }
-
-    /// Whether the peer is healthy but negotiated an older protocol revision.
-    var isProtocolTooOld: Bool {
-        if case .protocolTooOld = self { true } else { false }
     }
 
     var description: String {
@@ -165,23 +164,146 @@ struct RustOpenFile: Sendable {
     let localPath: Data?
 }
 
+enum RustOpenAcknowledgementError: Error {
+    case transport(Error)
+    case synchronized(Error)
+
+    var underlying: Error {
+        switch self {
+        case let .transport(error), let .synchronized(error): error
+        }
+    }
+
+    var isTransport: Bool {
+        if case .transport = self { return true }
+        return false
+    }
+}
+
+final class RustOpenHandle: @unchecked Sendable {
+    let file: RustOpenFile
+    private let pool: IPCConnectionPool
+    private let lock = NSLock()
+    private var connection: IPCConnection?
+    private var failed = false
+
+    fileprivate init(file: RustOpenFile, pool: IPCConnectionPool, connection: IPCConnection) {
+        self.file = file
+        self.pool = pool
+        self.connection = connection
+    }
+
+    func acknowledgeLease() throws {
+        lock.lock()
+        guard let connection else {
+            lock.unlock()
+            throw RustOpenAcknowledgementError.synchronized(RustBackendError.invalidProtocol)
+        }
+        guard connection.negotiatedMinor >= 2 else {
+            lock.unlock()
+            return
+        }
+        var request = IPCEncoder(capacity: 8)
+        request.append(file.lease)
+        let result: Result<Data, RustBackendError>
+        do {
+            result = try connection.request(.acknowledgeLease, request.data)
+        } catch {
+            failed = true
+            let poisoned = takeConnectionLocked()
+            lock.unlock()
+            if let poisoned {
+                pool.checkin(poisoned, reusable: false)
+            }
+            pool.recoverAmbiguousClose(lease: file.lease)
+            throw RustOpenAcknowledgementError.transport(error)
+        }
+        do {
+            let response = try result.get()
+            guard response.isEmpty else { throw RustBackendError.invalidProtocol }
+        } catch {
+            failed = true
+            lock.unlock()
+            throw RustOpenAcknowledgementError.synchronized(error)
+        }
+        lock.unlock()
+    }
+
+    func reject() throws {
+        lock.lock()
+        let connection = takeConnectionLocked()
+        lock.unlock()
+        guard let connection else { return }
+        defer { pool.checkin(connection, reusable: false) }
+        var request = IPCEncoder(capacity: 8)
+        request.append(file.lease)
+        do {
+            _ = try connection.request(.close, request.data).get()
+            pool.completeClose(lease: file.lease)
+        } catch let error as RustBackendError where error.posixCode == EINVAL {
+            pool.completeClose(lease: file.lease)
+            return
+        } catch {
+            pool.enqueueClose(lease: file.lease)
+            throw error
+        }
+    }
+
+    func finish() {
+        lock.lock()
+        let connection = takeConnectionLocked()
+        let reusable = !failed
+        lock.unlock()
+        if let connection {
+            if reusable {
+                pool.checkin(connection, reusable: true)
+            } else {
+                pool.checkin(connection, reusable: false)
+                pool.enqueueClose(lease: file.lease)
+            }
+        }
+    }
+
+    func invalidate() {
+        lock.lock()
+        let connection = takeConnectionLocked()
+        lock.unlock()
+        if let connection {
+            pool.checkin(connection, reusable: false)
+            pool.enqueueClose(lease: file.lease)
+        }
+    }
+
+    deinit { invalidate() }
+
+    private func takeConnectionLocked() -> IPCConnection? {
+        let connection = connection
+        self.connection = nil
+        return connection
+    }
+}
+
 /// A pooled client for one Rust process. Each checked-out connection processes
 /// one request at a time, while independent FSKit callbacks run in parallel.
 final class RustBackend: @unchecked Sendable {
+    static let defaultRequestTimeout: TimeInterval = 30
+
     private let pool: IPCConnectionPool
     let configuration: RustBackendConfiguration
 
-    init(resourceURL: URL) throws {
-        guard resourceURL.scheme?.lowercased() == "fsk",
-              let components = URLComponents(url: resourceURL, resolvingAgainstBaseURL: false),
-              let socketPath = components.queryItems?.first(where: { $0.name == "socket" })?.value,
-              let tokenHex = components.queryItems?.first(where: { $0.name == "token" })?.value,
-              let token = Data(hex: tokenHex),
-              token.count == 32
-        else {
-            throw RustBackendError.invalidResource
+    static func isValidResource(_ resourceURL: URL) -> Bool {
+        (try? resourceParameters(resourceURL)) != nil
+    }
+
+    init(
+        resourceURL: URL,
+        requestTimeout: TimeInterval = RustBackend.defaultRequestTimeout
+    ) throws {
+        guard requestTimeout.isFinite, requestTimeout > 0 else {
+            throw RustBackendError.posix(EINVAL)
         }
-        pool = IPCConnectionPool(socketPath: socketPath, token: token)
+        let (socketPath, token) = try Self.resourceParameters(resourceURL)
+        pool = IPCConnectionPool(socketPath: socketPath, token: token, requestTimeout: requestTimeout)
         let response = try pool.request(.configuration)
         var decoder = IPCDecoder(response)
         configuration = RustBackendConfiguration(
@@ -190,6 +312,21 @@ final class RustBackend: @unchecked Sendable {
             supportsLocalFiles: try decoder.uint8() != 0,
             kernelCachePolicy: try decoder.uint8()
         )
+    }
+
+    private static func resourceParameters(_ resourceURL: URL) throws -> (socketPath: String, token: Data) {
+        guard resourceURL.scheme?.lowercased() == "fsk",
+              let components = URLComponents(url: resourceURL, resolvingAgainstBaseURL: false),
+              let socketPath = components.queryItems?.first(where: { $0.name == "socket" })?.value,
+              !socketPath.isEmpty,
+              let tokenHex = components.queryItems?.first(where: { $0.name == "token" })?.value,
+              let token = Data(hex: tokenHex),
+              token.count == 32
+        else {
+            throw RustBackendError.invalidResource
+        }
+        _ = try unixSocketPathBytes(socketPath)
+        return (socketPath, token)
     }
 
     func statfs() throws -> FSKStatFS {
@@ -252,6 +389,9 @@ final class RustBackend: @unchecked Sendable {
         let eof = try decoder.uint8() != 0
         let entryCount = Int(try decoder.uint32())
         let nameCount = Int(try decoder.uint32())
+        guard entryCount <= decoder.remainingCount / ipcDirectoryEntryWireSize else {
+            throw RustBackendError.invalidProtocol
+        }
         var entries = [FSKDirEntry]()
         entries.reserveCapacity(entryCount)
         for _ in 0..<entryCount {
@@ -266,6 +406,20 @@ final class RustBackend: @unchecked Sendable {
             )
         }
         let names = try decoder.data(count: nameCount)
+        for entry in entries {
+            let start = Int(entry.name_offset)
+            guard start <= names.count,
+                  Int(entry.name_length) <= names.count - start
+            else {
+                throw RustBackendError.invalidProtocol
+            }
+        }
+        guard entries.allSatisfy({ $0.next_cookie > cookie }) else {
+            throw RustBackendError.posix(ERANGE)
+        }
+        guard entries.allSatisfy({ $0.next_cookie <= UInt64.max - fskDirectoryCookieBias }) else {
+            throw RustBackendError.posix(EOVERFLOW)
+        }
         let batch = RustDirectoryBatch(
             entries: entries,
             names: names,
@@ -300,7 +454,11 @@ final class RustBackend: @unchecked Sendable {
         request.append(offset)
         request.append(data)
         var decoder = IPCDecoder(try pool.request(.write, request.data))
-        return Int(try decoder.uint64())
+        let rawCount = try decoder.uint64()
+        guard rawCount <= UInt64(data.count), let count = Int(exactly: rawCount) else {
+            throw RustBackendError.invalidProtocol
+        }
+        return count
     }
 
     func create(parent: UInt64, name: Data, kind: UInt8, mode: UInt32) throws -> UInt64 {
@@ -328,7 +486,9 @@ final class RustBackend: @unchecked Sendable {
         var request = IPCEncoder(capacity: 12)
         request.append(inode)
         request.append(UInt32(capacity))
-        return try pool.request(.readlink, request.data)
+        let response = try pool.request(.readlink, request.data)
+        guard response.count <= capacity else { throw RustBackendError.invalidProtocol }
+        return response
     }
 
     func remove(parent: UInt64, name: Data, inode: UInt64) throws {
@@ -360,22 +520,18 @@ final class RustBackend: @unchecked Sendable {
         _ = try pool.request(.sync)
     }
 
-    func open(inode: UInt64, writable: Bool) throws -> RustOpenFile {
-        var request = IPCEncoder(capacity: 9)
-        request.append(inode)
-        request.append(writable ? UInt8(1) : UInt8(0))
-        var decoder = IPCDecoder(try pool.request(.open, request.data))
-        let lease = try decoder.uint64()
-        let source = try decoder.uint8()
-        let generation = try decoder.uint64()
-        let localPath = source == 1 ? decoder.remainingData() : nil
-        return RustOpenFile(lease: lease, generation: generation, localPath: localPath)
+    func open(inode: UInt64, writable: Bool) throws -> RustOpenHandle {
+        try pool.open(inode: inode, writable: writable)
     }
 
     func close(lease: UInt64) throws {
         var request = IPCEncoder(capacity: 8)
         request.append(lease)
         _ = try pool.request(.close, request.data)
+    }
+
+    func retryPendingCloses() -> Error? {
+        return pool.retryPendingCloses()
     }
 }
 
@@ -401,14 +557,21 @@ private func decodeAttributes(_ data: Data) throws -> FSKAttributes {
 private final class IPCConnectionPool: @unchecked Sendable {
     private let socketPath: String
     private let token: Data
+    private let requestTimeout: TimeInterval
+    private let leaseCleanupTimeout: TimeInterval
     private let condition = NSCondition()
     private var idle = [IPCConnection]()
     private var connectionCount = 0
+    private let pendingCloseLock = NSLock()
+    private var pendingCloses: [UInt64: PendingCloseState] = [:]
+    private var nextCloseToken: UInt64 = 0
     private let maximumConnections = max(4, min(32, ProcessInfo.processInfo.activeProcessorCount))
 
-    init(socketPath: String, token: Data) {
+    init(socketPath: String, token: Data, requestTimeout: TimeInterval) {
         self.socketPath = socketPath
         self.token = token
+        self.requestTimeout = requestTimeout
+        self.leaseCleanupTimeout = min(requestTimeout, 1)
     }
 
     /// Send a request. `minimumMinor` is the protocol revision the operation
@@ -417,25 +580,28 @@ private final class IPCConnectionPool: @unchecked Sendable {
     func request(
         _ operation: IPCOperation,
         _ body: Data = Data(),
-        minimumMinor: UInt16 = 0
+        minimumMinor: UInt16 = 0,
+        timeout: TimeInterval? = nil,
+        retryPending: Bool = true
     ) throws -> Data {
-        let connection = try checkout()
-        var reusable = true
+        if retryPending { _ = retryPendingCloses() }
+        let connection = try checkout(timeout: timeout)
+        var reusable = false
         defer { checkin(connection, reusable: reusable) }
-        do {
-            return try connection.request(operation, body, minimumMinor: minimumMinor)
-        } catch let error as RustBackendError {
-            // A minor-version refusal happens before anything is written, so
-            // the connection is still healthy.
-            reusable = !error.isProtocolTooOld
-            throw error
-        } catch {
-            reusable = false
-            throw error
-        }
+        // A thrown exchange failure may leave the stream out of sync. Drop
+        // the socket without replaying the request: the server may have run it.
+        let result = try connection.request(
+            operation,
+            body,
+            minimumMinor: minimumMinor,
+            timeout: timeout
+        )
+        reusable = true
+        return try result.get()
     }
 
-    private func checkout() throws -> IPCConnection {
+    private func checkout(timeout: TimeInterval? = nil) throws -> IPCConnection {
+        let deadline = timeout.map { Date(timeIntervalSinceNow: $0) }
         condition.lock()
         while true {
             if let connection = idle.popLast() {
@@ -446,7 +612,12 @@ private final class IPCConnectionPool: @unchecked Sendable {
                 connectionCount += 1
                 condition.unlock()
                 do {
-                    return try IPCConnection(socketPath: socketPath, token: token)
+                    return try IPCConnection(
+                        socketPath: socketPath,
+                        token: token,
+                        requestTimeout: requestTimeout,
+                        handshakeTimeout: timeout
+                    )
                 } catch {
                     condition.lock()
                     connectionCount -= 1
@@ -455,11 +626,18 @@ private final class IPCConnectionPool: @unchecked Sendable {
                     throw error
                 }
             }
-            condition.wait()
+            if let deadline {
+                guard condition.wait(until: deadline) else {
+                    condition.unlock()
+                    throw RustBackendError.posix(ETIMEDOUT)
+                }
+            } else {
+                condition.wait()
+            }
         }
     }
 
-    private func checkin(_ connection: IPCConnection, reusable: Bool) {
+    fileprivate func checkin(_ connection: IPCConnection, reusable: Bool) {
         condition.lock()
         if reusable {
             idle.append(connection)
@@ -469,20 +647,156 @@ private final class IPCConnectionPool: @unchecked Sendable {
         condition.signal()
         condition.unlock()
     }
+
+    func retryPendingCloses() -> Error? {
+        pendingCloseLock.lock()
+        let leases = pendingCloses.keys.sorted()
+        pendingCloseLock.unlock()
+        var firstError: Error?
+        for lease in leases {
+            if let error = retryPendingClose(lease), firstError == nil {
+                firstError = error
+            }
+        }
+        return firstError
+    }
+
+    func recoverAmbiguousClose(lease: UInt64) {
+        enqueueClose(lease: lease)
+        _ = retryPendingClose(lease)
+    }
+
+    func enqueueClose(lease: UInt64) {
+        pendingCloseLock.lock()
+        if pendingCloses[lease] == nil {
+            pendingCloses[lease] = PendingCloseState()
+        }
+        pendingCloseLock.unlock()
+    }
+
+    func completeClose(lease: UInt64) {
+        pendingCloseLock.lock()
+        pendingCloses.removeValue(forKey: lease)
+        pendingCloseLock.unlock()
+    }
+
+    private func retryPendingClose(_ lease: UInt64) -> Error? {
+        pendingCloseLock.lock()
+        guard var state = pendingCloses[lease] else {
+            pendingCloseLock.unlock()
+            return nil
+        }
+        guard !state.inFlight else {
+            let error = state.lastError ?? POSIXError(.EBUSY)
+            pendingCloseLock.unlock()
+            return error
+        }
+        nextCloseToken &+= 1
+        let token = nextCloseToken
+        state.inFlight = true
+        state.token = token
+        pendingCloses[lease] = state
+        pendingCloseLock.unlock()
+
+        var failure: Error?
+        do {
+            try closeLease(lease, timeout: leaseCleanupTimeout)
+        } catch let error as RustBackendError where error.posixCode == EINVAL {
+            // An absent lease is already clean on legacy and idempotent peers.
+            failure = nil
+        } catch {
+            failure = error
+        }
+
+        pendingCloseLock.lock()
+        guard var current = pendingCloses[lease], current.token == token else {
+            pendingCloseLock.unlock()
+            return nil
+        }
+        if let failure {
+            current.inFlight = false
+            current.lastError = failure
+            pendingCloses[lease] = current
+        } else {
+            pendingCloses.removeValue(forKey: lease)
+        }
+        pendingCloseLock.unlock()
+        return failure
+    }
+
+    private func closeLease(_ lease: UInt64, timeout: TimeInterval) throws {
+        var request = IPCEncoder(capacity: 8)
+        request.append(lease)
+        _ = try self.request(.close, request.data, timeout: timeout, retryPending: false)
+    }
+
+    func open(inode: UInt64, writable: Bool) throws -> RustOpenHandle {
+        _ = retryPendingCloses()
+        let connection = try checkout()
+        var lease: UInt64?
+        do {
+            var request = IPCEncoder(capacity: 9)
+            request.append(inode)
+            request.append(writable ? UInt8(1) : UInt8(0))
+            var decoder = IPCDecoder(try connection.request(.open, request.data).get())
+            let decodedLease = try decoder.uint64()
+            lease = decodedLease
+            let source = try decoder.uint8()
+            let generation = try decoder.uint64()
+            let localPath = source == 1 ? decoder.remainingData() : nil
+            return RustOpenHandle(
+                file: RustOpenFile(lease: decodedLease, generation: generation, localPath: localPath),
+                pool: self,
+                connection: connection
+            )
+        } catch {
+            if let lease { enqueueClose(lease: lease) }
+            checkin(connection, reusable: false)
+            throw error
+        }
+    }
+
+    private struct PendingCloseState {
+        var inFlight = false
+        var lastError: Error?
+        var token: UInt64?
+    }
 }
 
 private final class IPCConnection {
     private var descriptor: Int32
+    private let requestTimeout: TimeInterval
     private var nextRequestID: UInt64 = 2
     /// Protocol revision agreed during `hello`: the lower of the two sides.
     private(set) var negotiatedMinor: UInt16 = 0
 
-    init(socketPath: String, token: Data) throws {
+    init(
+        socketPath: String,
+        token: Data,
+        requestTimeout: TimeInterval,
+        handshakeTimeout: TimeInterval? = nil
+    ) throws {
+        self.requestTimeout = requestTimeout
         descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw RustBackendError.posix(errno) }
         do {
+            let seconds = Int(requestTimeout)
+            let microseconds = Int((requestTimeout - TimeInterval(seconds)) * 1_000_000)
+            var timeout = timeval(tv_sec: seconds, tv_usec: Int32(microseconds))
+            for option in [SO_RCVTIMEO, SO_SNDTIMEO] {
+                guard setsockopt(
+                    descriptor,
+                    SOL_SOCKET,
+                    option,
+                    &timeout,
+                    socklen_t(MemoryLayout<timeval>.size)
+                ) == 0 else {
+                    throw RustBackendError.posix(errno)
+                }
+            }
             try connect(path: socketPath)
-            let hello = try requestRaw(.hello, token, requestID: 1)
+            let hello = try requestRaw(.hello, token, requestID: 1, timeout: handshakeTimeout)
+            _ = try hello.result.get()
             negotiatedMinor = hello.minor
         } catch {
             Darwin.close(descriptor)
@@ -497,35 +811,37 @@ private final class IPCConnection {
         }
     }
 
+    /// Returns errors from a complete reply or local validation as a result;
+    /// throws only when the stream can no longer be reused.
     func request(
         _ operation: IPCOperation,
         _ body: Data = Data(),
-        minimumMinor: UInt16 = 0
-    ) throws -> Data {
+        minimumMinor: UInt16 = 0,
+        timeout: TimeInterval? = nil
+    ) throws -> Result<Data, RustBackendError> {
         guard negotiatedMinor >= minimumMinor else {
-            throw RustBackendError.protocolTooOld(
+            return .failure(.protocolTooOld(
                 required: minimumMinor,
                 negotiated: negotiatedMinor
-            )
+            ))
         }
-        return try requestRaw(operation, body).body
-    }
-
-    private func requestRaw(
-        _ operation: IPCOperation,
-        _ body: Data
-    ) throws -> (body: Data, minor: UInt16) {
+        guard body.count <= ipcMaximumFrame else { return .failure(.posix(E2BIG)) }
         let requestID = nextRequestID
         nextRequestID &+= 1
-        return try requestRaw(operation, body, requestID: requestID)
+        return try requestRaw(
+            operation,
+            body,
+            requestID: requestID,
+            timeout: timeout
+        ).result
     }
 
     private func requestRaw(
         _ operation: IPCOperation,
         _ body: Data,
-        requestID: UInt64
-    ) throws -> (body: Data, minor: UInt16) {
-        guard body.count <= ipcMaximumFrame else { throw RustBackendError.posix(E2BIG) }
+        requestID: UInt64,
+        timeout: TimeInterval? = nil
+    ) throws -> (result: Result<Data, RustBackendError>, minor: UInt16) {
         var header = IPCEncoder(capacity: ipcHeaderLength)
         header.append(ipcMagic)
         header.append(ipcProtocolMajor)
@@ -534,9 +850,10 @@ private final class IPCConnection {
         header.append(UInt32(body.count))
         header.append(ipcProtocolMinor)
         header.append(UInt16(0))
-        try writePair(header.data, body)
+        let deadline = DispatchTime.now() + (timeout ?? requestTimeout)
+        try writePair(header.data, body, deadline: deadline)
 
-        let responseHeader = try readExactly(ipcHeaderLength)
+        let responseHeader = try readExactly(ipcHeaderLength, deadline: deadline)
         var decoder = IPCDecoder(responseHeader)
         guard try decoder.uint32() == ipcMagic else {
             throw RustBackendError.invalidProtocol
@@ -555,11 +872,8 @@ private final class IPCConnection {
         let status = try decoder.int32()
         let length = Int(try decoder.uint32())
         guard length <= ipcMaximumFrame else { throw RustBackendError.invalidProtocol }
-        let response = try readExactly(length)
-        if status != 0 {
-            throw RustBackendError.posix(status)
-        }
-        return (response, serverMinor)
+        let response = try readExactly(length, deadline: deadline)
+        return (status == 0 ? .success(response) : .failure(.posix(status)), serverMinor)
     }
 
     private func connect(path: String) throws {
@@ -582,10 +896,11 @@ private final class IPCConnection {
         guard status == 0 else { throw RustBackendError.posix(errno) }
     }
 
-    private func writeAll(_ data: Data) throws {
+    private func writeAll(_ data: Data, deadline: DispatchTime) throws {
         try data.withUnsafeBytes { raw in
             var offset = 0
             while offset < raw.count {
+                try waitUntilReady(Int16(POLLOUT), deadline: deadline)
                 let count = Darwin.write(descriptor, raw.baseAddress! + offset, raw.count - offset)
                 if count < 0 && errno == EINTR { continue }
                 guard count > 0 else { throw RustBackendError.posix(errno == 0 ? EPIPE : errno) }
@@ -594,9 +909,9 @@ private final class IPCConnection {
         }
     }
 
-    private func writePair(_ header: Data, _ body: Data) throws {
+    private func writePair(_ header: Data, _ body: Data, deadline: DispatchTime) throws {
         if body.isEmpty {
-            try writeAll(header)
+            try writeAll(header, deadline: deadline)
             return
         }
         try header.withUnsafeBytes { headerBytes in
@@ -611,34 +926,36 @@ private final class IPCConnection {
                         iov_len: bodyBytes.count
                     ),
                 ]
+                try waitUntilReady(Int16(POLLOUT), deadline: deadline)
                 let count = Darwin.writev(descriptor, &vectors, 2)
                 if count < 0 && errno == EINTR {
-                    try writeAll(header)
-                    try writeAll(body)
+                    try writeAll(header, deadline: deadline)
+                    try writeAll(body, deadline: deadline)
                     return
                 }
                 guard count > 0 else {
                     throw RustBackendError.posix(errno == 0 ? EPIPE : errno)
                 }
                 if count < headerBytes.count {
-                    try writeAll(header.subdata(in: count..<headerBytes.count))
-                    try writeAll(body)
+                    try writeAll(header.subdata(in: count..<headerBytes.count), deadline: deadline)
+                    try writeAll(body, deadline: deadline)
                 } else {
                     let bodyOffset = count - headerBytes.count
                     if bodyOffset < bodyBytes.count {
-                        try writeAll(body.subdata(in: bodyOffset..<bodyBytes.count))
+                        try writeAll(body.subdata(in: bodyOffset..<bodyBytes.count), deadline: deadline)
                     }
                 }
             }
         }
     }
 
-    private func readExactly(_ length: Int) throws -> Data {
+    private func readExactly(_ length: Int, deadline: DispatchTime) throws -> Data {
         if length == 0 { return Data() }
         var data = Data(count: length)
         try data.withUnsafeMutableBytes { raw in
             var offset = 0
             while offset < raw.count {
+                try waitUntilReady(Int16(POLLIN), deadline: deadline)
                 let count = Darwin.read(descriptor, raw.baseAddress! + offset, raw.count - offset)
                 if count < 0 && errno == EINTR { continue }
                 guard count > 0 else { throw RustBackendError.posix(errno == 0 ? ECONNRESET : errno) }
@@ -647,19 +964,35 @@ private final class IPCConnection {
         }
         return data
     }
+
+    private func waitUntilReady(_ events: Int16, deadline: DispatchTime) throws {
+        while true {
+            let now = DispatchTime.now()
+            guard now.uptimeNanoseconds < deadline.uptimeNanoseconds else {
+                throw RustBackendError.posix(ETIMEDOUT)
+            }
+            let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000
+            let timeout = Int32(min(ceil(remaining), Double(Int32.max)))
+            var descriptor = pollfd(fd: self.descriptor, events: events, revents: 0)
+            let result = Darwin.poll(&descriptor, 1, timeout)
+            if result < 0 {
+                if errno == EINTR { continue }
+                throw RustBackendError.posix(errno)
+            }
+            guard result > 0 else { throw RustBackendError.posix(ETIMEDOUT) }
+            if descriptor.revents & events != 0 { return }
+            if descriptor.revents & Int16(POLLHUP) != 0 {
+                throw RustBackendError.posix(ECONNRESET)
+            }
+            if descriptor.revents & Int16(POLLERR | POLLNVAL) != 0 { return }
+        }
+    }
 }
 
 func unixSocketAddress(path: String) throws -> (sockaddr_un, socklen_t) {
-    let bytes = Array(path.utf8CString)
+    let bytes = try unixSocketPathBytes(path)
     let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path)!
-    guard bytes.count <= MemoryLayout.size(ofValue: sockaddr_un().sun_path) else {
-        throw RustBackendError.posix(ENAMETOOLONG)
-    }
     let length = pathOffset + bytes.count - 1
-    guard length <= UInt8.max else {
-        throw RustBackendError.posix(ENAMETOOLONG)
-    }
-
     var address = sockaddr_un()
     address.sun_len = UInt8(length)
     address.sun_family = sa_family_t(AF_UNIX)
@@ -669,6 +1002,20 @@ func unixSocketAddress(path: String) throws -> (sockaddr_un, socklen_t) {
         }
     }
     return (address, socklen_t(length))
+}
+
+private func unixSocketPathBytes(_ path: String) throws -> [CChar] {
+    guard !path.utf8.contains(0) else { throw RustBackendError.posix(EINVAL) }
+    let bytes = Array(path.utf8CString)
+    let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path)!
+    guard bytes.count <= MemoryLayout.size(ofValue: sockaddr_un().sun_path) else {
+        throw RustBackendError.posix(ENAMETOOLONG)
+    }
+    let length = pathOffset + bytes.count - 1
+    guard length <= UInt8.max else {
+        throw RustBackendError.posix(ENAMETOOLONG)
+    }
+    return bytes
 }
 
 private struct IPCEncoder {
@@ -692,6 +1039,8 @@ private struct IPCEncoder {
 private struct IPCDecoder {
     private let data: Data
     private var offset = 0
+
+    var remainingCount: Int { data.count - offset }
 
     init(_ data: Data) {
         self.data = data

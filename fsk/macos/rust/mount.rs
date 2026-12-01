@@ -1,11 +1,12 @@
 //! macOS mount-session lifecycle.
 
 use crate::{Filesystem, NetworkFilesystem, ipc::Service};
+use parking_lot::Mutex;
 use std::{
     fs::{self, File},
     io::{self, Read},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{FileTypeExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -31,13 +32,18 @@ pub struct MountOptions {
 
 /// An active `FSKit` mount backed by this process.
 ///
-/// Dropping the value unmounts the path, closes the IPC listener, and removes
-/// its private socket. Keep it alive for as long as the filesystem should be
-/// available.
+/// Dropping the value attempts to unmount the path and always stops the local
+/// IPC service, closes its listener, and removes its private socket. If
+/// `diskutil` fails, the path can remain mounted. Keep the value alive for as
+/// long as the filesystem should be available.
 pub struct MountSession {
     mount_path: PathBuf,
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
+    state: Mutex<SessionState>,
+}
+
+struct SessionState {
     accept_thread: Option<JoinHandle<()>>,
     mounted: bool,
 }
@@ -108,13 +114,18 @@ impl MountSession {
         &self.mount_path
     }
 
-    /// Explicitly unmount. Calling this is optional; [`Drop`] does the same.
+    /// Explicitly unmount. Calling this is optional; [`Drop`] also attempts it.
+    ///
+    /// A failed explicit unmount leaves the mount and its service alive so the
+    /// caller can retry through the same immutable session binding. In contrast,
+    /// [`Drop`] always performs best-effort local cleanup: it attempts unmount
+    /// again and releases the socket and accept thread even if `diskutil` fails.
     ///
     /// # Errors
     ///
     /// Returns an error if `diskutil` cannot unmount the path.
-    pub fn unmount(mut self) -> io::Result<()> {
-        self.unmount_inner()
+    pub fn unmount(&self) -> io::Result<()> {
+        self.unmount_inner(&mut self.state.lock())
     }
 
     fn start(
@@ -129,7 +140,7 @@ impl MountSession {
             fs::create_dir_all(parent)?;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
-        let listener = UnixListener::bind(&socket_path)?;
+        let listener = bind_listener(&socket_path)?;
         // Any early return below must not leave the bound socket behind.
         let mut socket_cleanup = SocketCleanup {
             path: socket_path.clone(),
@@ -158,8 +169,10 @@ impl MountSession {
                             thread::sleep(Duration::from_millis(5));
                         }
                         Err(error) if retryable_accept_error(&error) => {
-                            // A single aborted handshake must not stop a
-                            // mounted volume from accepting connections.
+                            // Aborted handshakes and temporary descriptor or
+                            // memory pressure must not stop the volume. Back
+                            // off so persistent EMFILE does not spin a CPU.
+                            thread::sleep(Duration::from_millis(10));
                         }
                         Err(_) => break,
                     }
@@ -198,39 +211,56 @@ impl MountSession {
             mount_path,
             socket_path,
             stop,
-            accept_thread: Some(accept_thread),
-            mounted: true,
+            state: Mutex::new(SessionState {
+                accept_thread: Some(accept_thread),
+                mounted: true,
+            }),
         })
     }
 
-    fn unmount_inner(&mut self) -> io::Result<()> {
-        let result = if self.mounted {
-            let output = Command::new("/usr/sbin/diskutil")
+    fn unmount_inner(&self, state: &mut SessionState) -> io::Result<()> {
+        // The state lock serializes unmount attempts and teardown. The accept
+        // worker only reads the stop flag, so joining it under this lock
+        // cannot deadlock on session state.
+        let result = if state.mounted {
+            match Command::new("/usr/sbin/diskutil")
                 .arg("unmount")
                 .arg(&self.mount_path)
-                .output()?;
-            self.mounted = false;
-            if output.status.success() {
-                Ok(())
-            } else {
-                Err(io::Error::other(
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    state.mounted = false;
+                    Ok(())
+                }
+                Ok(output) => Err(io::Error::other(
                     String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                ))
+                )),
+                Err(error) => Err(error),
             }
         } else {
             Ok(())
         };
-        if let Some(thread) = self.accept_thread.take() {
+        if result.is_ok() {
+            self.stop_service(state);
+        }
+        result
+    }
+
+    fn stop_service(&self, state: &mut SessionState) {
+        if let Some(thread) = state.accept_thread.take() {
             stop_accepting(&self.stop, &self.socket_path, thread);
         }
         let _ = fs::remove_file(&self.socket_path);
-        result
     }
 }
 
 impl Drop for MountSession {
     fn drop(&mut self) {
-        let _ = self.unmount_inner();
+        // An explicit unmount failure leaves the service usable for a retry.
+        // Drop cannot return that error, so always release local resources.
+        let mut state = self.state.lock();
+        let _ = self.unmount_inner(&mut state);
+        self.stop_service(&mut state);
     }
 }
 
@@ -263,6 +293,9 @@ fn retryable_accept_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
     )
 }
 
@@ -293,15 +326,46 @@ fn random_token() -> io::Result<[u8; 32]> {
 
 fn socket_path() -> io::Result<PathBuf> {
     let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
-    let home = std::env::var_os("HOME").ok_or_else(|| {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "could not locate the user home directory",
         )
-    })?;
-    Ok(PathBuf::from(home)
+    })?);
+    if !home.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HOME must be an absolute path",
+        ));
+    }
+    Ok(home
         .join("Library/Group Containers/group.dev.specta.fsk/Runtime")
         .join(format!("{}-{id}.sock", std::process::id())))
+}
+
+/// Binds the per-process socket, recovering a pathname left behind by a
+/// process that exited without unlinking its listener. A live listener or a
+/// non-socket file is never removed.
+fn bind_listener(path: &Path) -> io::Result<UnixListener> {
+    match UnixListener::bind(path) {
+        Err(error) if error.raw_os_error() == Some(libc::EADDRINUSE) => {
+            match UnixStream::connect(path) {
+                Err(connect_error) if connect_error.raw_os_error() == Some(libc::ECONNREFUSED) => {
+                    let metadata = fs::symlink_metadata(path)?;
+                    if !metadata.file_type().is_socket() {
+                        return Err(error);
+                    }
+                    fs::remove_file(path)?;
+                    UnixListener::bind(path)
+                }
+                Err(connect_error) if connect_error.kind() == io::ErrorKind::NotFound => {
+                    UnixListener::bind(path)
+                }
+                Ok(_) | Err(_) => Err(error),
+            }
+        }
+        result => result,
+    }
 }
 
 fn resource_url(socket: &Path, token: &[u8; 32]) -> String {
@@ -370,6 +434,33 @@ mod tests {
     }
 
     #[test]
+    fn unmount_accepts_an_immutable_binding_and_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("test.sock");
+        fs::write(&socket, b"").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let accept_thread = thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let session = MountSession {
+            mount_path: directory.path().to_path_buf(),
+            socket_path: socket.clone(),
+            stop,
+            state: Mutex::new(SessionState {
+                accept_thread: Some(accept_thread),
+                mounted: false,
+            }),
+        };
+
+        session.unmount().unwrap();
+        session.unmount().unwrap();
+        assert!(!socket.exists());
+    }
+
+    #[test]
     fn socket_cleanup_removes_only_an_armed_socket() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("test.sock");
@@ -389,3 +480,7 @@ mod tests {
         assert!(socket.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "mount_audit_tests.rs"]
+mod audit_tests;

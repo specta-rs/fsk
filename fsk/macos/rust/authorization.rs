@@ -2,17 +2,21 @@
 
 use std::{
     env,
-    ffi::CString,
-    fs, io,
+    ffi::{CString, OsStr},
+    fs,
+    io::{self, Read},
+    os::fd::FromRawFd,
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
+        process::CommandExt,
     },
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::authorization::AuthorizationStatus;
@@ -39,6 +43,14 @@ const LEGACY_PROTOCOL_MAJOR: u16 = 1;
 const RELEASE_BASE_URL: &str = "https://github.com/specta-rs/fsk/releases/download";
 const RELEASE_API_URL: &str = "https://api.github.com/repos/specta-rs/fsk/releases/tags";
 const STALE_ENTRY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const AUTHORIZATION_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_AUTHORIZATION_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_RELEASE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RELEASE_METADATA_BYTES: u64 = 1024 * 1024;
+const MAX_RELEASE_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RELEASE_ENTRIES: u64 = 10_000;
 static APP_MUTATION: Mutex<()> = Mutex::new(());
 static ENTRY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -108,6 +120,14 @@ pub enum InstallPhase {
 /// `.app`; it is not a directory that contains the bundle. The value is
 /// normalized before use, and relative paths or paths containing `..` are
 /// rejected. With an override, no legacy `/Applications` copy is touched.
+/// The destination parent must be private and owner-only. Do not use
+/// `/Applications`, `/tmp`, or a shared directory. A machine-wide
+/// `/Applications` installation requires a separate privileged installer and
+/// is not supported by this helper's staging path. Mode checks do not enumerate
+/// POSIX ACLs, so the parent must also have restrictive ACLs.
+/// A symlinked default install parent is resolved to its target directory; that
+/// target is validated and made private. A symlink at the final `FSK.app` path
+/// is still treated as a link and is never followed by destructive operations.
 ///
 /// If `GITHUB_TOKEN` or `GH_TOKEN` is set, the release asset is resolved through
 /// the GitHub API so a private release can be downloaded. Set
@@ -131,6 +151,8 @@ pub enum InstallPhase {
 ///
 /// Returns an error if the release cannot be downloaded, unpacked, validated,
 /// or installed. Installing in the chosen destination may require permission.
+/// Returns [`io::ErrorKind::PermissionDenied`] if the destination parent is
+/// not private and owner-only.
 /// Returns [`io::ErrorKind::InvalidInput`] if `FSK_APP_PATH` is relative,
 /// contains `..`, or does not name a folder ending in `.app`.
 pub fn install() -> io::Result<AppInstallOutcome> {
@@ -143,7 +165,7 @@ pub fn install() -> io::Result<AppInstallOutcome> {
 /// the network round-trip and code-signature checks. The callback runs on the
 /// calling thread; keep it cheap and do not block.
 ///
-/// ```
+/// ```no_run
 /// # #[cfg(target_os = "macos")]
 /// # fn main() -> std::io::Result<()> {
 /// let outcome = fsk::install_with_progress(|phase| match phase {
@@ -172,7 +194,10 @@ fn install_inner(progress: &mut dyn FnMut(InstallPhase)) -> io::Result<AppInstal
     let configured = env::var_os("FSK_APP_PATH");
     let destination = app_path_from(configured.clone(), env::var_os("HOME"))?;
     let parent = destination_parent(&destination)?;
-    fs::create_dir_all(parent).map_err(|error| fs_error("create", parent, &error))?;
+    create_install_parent(parent)?;
+    if configured.is_none() {
+        make_default_install_parent_private(parent)?;
+    }
     // The lock is held on the directory itself, so no lock file is created and
     // only read permission on the parent is required.
     let _lock = AppLock::acquire(parent)?;
@@ -222,6 +247,9 @@ fn install_inner(progress: &mut dyn FnMut(InstallPhase)) -> io::Result<AppInstal
 /// removed best-effort. Every destination backup is removed so a later install
 /// cannot restore an app that was just uninstalled; a crash between removing the
 /// app and its backups can still leave one behind.
+/// Dedicated non-expiring rollback recoveries are removed as well after a
+/// successful or absent explicit uninstall; normal stale cleanup never expires
+/// them automatically.
 ///
 /// This operation is synchronous and is serialized with installation calls in
 /// the same process and, through an exclusive lock on the destination's parent
@@ -253,11 +281,14 @@ pub fn uninstall() -> io::Result<bool> {
         let _lock = AppLock::acquire(parent)?;
         removed = uninstall_app_at(&app)?;
         let _ = cleanup_stale_entries(parent, name, "install");
-        // Remove every backup for this destination, not just stale ones. A
-        // recent backup would otherwise be restored by a later install, making
-        // the uninstall non-durable. The parent lock means no cooperating
-        // process can own one right now.
+        let _ = cleanup_stale_entries(parent, name, "race");
+        // Remove every backup and dedicated recovery for this destination, not
+        // just stale ones. Otherwise a later install could restore an app that
+        // was just uninstalled. The parent lock excludes cooperating processes.
         let _ = remove_matching_entries(parent, name, "backup");
+        // Explicit uninstall is durable, so dedicated rollback recoveries are
+        // removed only after the destination itself was removed successfully.
+        let _ = remove_matching_entries(parent, name, "recovery");
     }
     if configured.is_none() {
         removed |= remove_legacy_install();
@@ -280,22 +311,47 @@ pub fn uninstall() -> io::Result<bool> {
 /// `~/Library/Application Support/dev.specta.fsk/FSK.app` location, which is
 /// useful for development and app-local distributions. The value must be the
 /// full path of an `.app` bundle, not a directory that contains it.
+/// At the default location, an app that fails signature or Gatekeeper
+/// validation is treated as absent and is never executed. An explicit
+/// `FSK_APP_PATH` override may select an unsigned development build.
+/// A symlinked default install parent is resolved to its target directory and
+/// that target must not be group- or world-writable. The final app symlink is
+/// not followed by uninstall or replacement cleanup.
 ///
 /// # Errors
 ///
 /// Returns an error when the path is invalid, or when the app cannot be
-/// executed or returns invalid data.
+/// executed or returns invalid data. A default-location app is only executed
+/// after its release signature and Gatekeeper assessment pass; an explicit
+/// `FSK_APP_PATH` override may select an unsigned development build.
 pub fn authorization_status() -> io::Result<AuthorizationStatus> {
-    authorization_status_at(&app_path()?)
+    let configured = env::var_os("FSK_APP_PATH");
+    let app = app_path_from(configured.clone(), env::var_os("HOME"))?;
+    // Development overrides may be unsigned. The default location, however,
+    // must contain the verified release before its executable is run.
+    if !app_is_safe_to_execute(&app, configured.is_some()) {
+        return Ok(AuthorizationStatus::NotInstalled);
+    }
+    authorization_status_at(&app)
+}
+
+fn app_is_safe_to_execute(app: &Path, development_override: bool) -> bool {
+    if !app_matches_sdk(app) {
+        return false;
+    }
+    development_override || (default_install_parent_is_private(app) && validate_app(app).is_ok())
 }
 
 fn authorization_status_at(app: &Path) -> io::Result<AuthorizationStatus> {
     if !app_matches_sdk(app) {
         return Ok(AuthorizationStatus::NotInstalled);
     }
-    let output = Command::new(app.join(APP_EXECUTABLE))
-        .arg("--fsk-authorization-status")
-        .output()?;
+    let output = output_with_timeout(
+        Command::new(app.join(APP_EXECUTABLE)).arg("--fsk-authorization-status"),
+        AUTHORIZATION_STATUS_TIMEOUT,
+        MAX_AUTHORIZATION_OUTPUT_BYTES,
+        "FSK.app authorization status",
+    )?;
     if !output.status.success() {
         return Err(io::Error::other(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -315,10 +371,9 @@ fn authorization_status_at(app: &Path) -> io::Result<AuthorizationStatus> {
 
 /// Whether the app bundle at `app` can serve this SDK.
 ///
-/// This mirrors the bundle-identifier and protocol checks in [`validate_app`]
-/// without verifying the code signature: the status query only needs to decide
-/// whether [`install`] should run, and a development build selected through
-/// `FSK_APP_PATH` is not signed by the release identity.
+/// This mirrors the bundle-identifier and protocol checks in [`validate_app`].
+/// Public entry points separately require a valid release signature unless a
+/// development build was explicitly selected through `FSK_APP_PATH`.
 fn app_matches_sdk(app: &Path) -> bool {
     app.join(APP_EXECUTABLE).is_file()
         && app_bundle_identifier(app).ok().flatten().as_deref() == Some(APP_BUNDLE_IDENTIFIER)
@@ -371,14 +426,18 @@ fn extension_info_plist(app: &Path) -> Option<PathBuf> {
 /// Set `FSK_APP_PATH` to override the normal
 /// `~/Library/Application Support/dev.specta.fsk/FSK.app` location. The value
 /// must be the full path of an `.app` bundle, not a directory that contains it.
+/// The default-location app must pass release signature and Gatekeeper
+/// validation before it is opened. An explicit `FSK_APP_PATH` override may
+/// select an unsigned development build.
 ///
 /// # Errors
 ///
 /// Returns an error when the path is invalid, when the app is missing or does
 /// not match this SDK, or when macOS cannot open it.
 pub fn launch_app() -> io::Result<()> {
-    let app = app_path()?;
-    if !app_matches_sdk(&app) {
+    let configured = env::var_os("FSK_APP_PATH");
+    let app = app_path_from(configured.clone(), env::var_os("HOME"))?;
+    if !app_is_safe_to_execute(&app, configured.is_some()) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
@@ -417,22 +476,63 @@ fn install_from_release(
     destination: &Path,
     progress: &mut dyn FnMut(InstallPhase),
 ) -> io::Result<()> {
+    install_from_release_with_download(temporary, destination, download_release, progress)
+}
+
+fn install_from_release_with_download(
+    temporary: &Path,
+    destination: &Path,
+    download: impl Fn(&Path, &Path, &str) -> io::Result<()>,
+    progress: &mut dyn FnMut(InstallPhase),
+) -> io::Result<()> {
     let archive = temporary.join("FSK.zip");
     let extracted = temporary.join("extracted");
-    fs::DirBuilder::new()
+    let created = fs::DirBuilder::new()
         .mode(0o700)
         .create(&extracted)
-        .map_err(|error| fs_error("create", &extracted, &error))?;
+        .map_err(|error| fs_error("create", &extracted, &error));
+    let result = match created {
+        Ok(()) => install_from_release_inner(
+            temporary,
+            &archive,
+            &extracted,
+            destination,
+            &download,
+            progress,
+        ),
+        Err(error) => Err(error),
+    };
+    if result.is_err() {
+        let _ = remove_path(&extracted);
+    }
+    result
+}
+
+fn install_from_release_inner(
+    temporary: &Path,
+    archive: &Path,
+    extracted: &Path,
+    destination: &Path,
+    download: &impl Fn(&Path, &Path, &str) -> io::Result<()>,
+    progress: &mut dyn FnMut(InstallPhase),
+) -> io::Result<()> {
+    let destination_identity = capture_destination_expectation(destination)?;
+    verify_destination_expectation(destination, destination_identity)?;
     let tag = format!("v{APP_VERSION}");
     progress(InstallPhase::Downloading);
-    download_release(temporary, &archive, &tag)?;
+    download(temporary, archive, &tag)?;
+    // The download may take long enough for another process to replace the
+    // destination. Refuse before extracting or staging anything.
+    verify_destination_expectation(destination, destination_identity)?;
+    validate_archive_limits(archive)?;
     run(
         Command::new("/usr/bin/ditto")
             .args(["-x", "-k"])
-            .arg(&archive)
-            .arg(&extracted),
+            .arg(archive)
+            .arg(extracted),
         "unpack FSK.app",
     )?;
+    validate_extracted_limits(extracted)?;
 
     let source = extracted.join("FSK.app");
     require_real_directory(&source)?;
@@ -442,65 +542,305 @@ fn install_from_release(
     // The destination was validated in `install`, so it has a
     // parent and a final component.
     let parent = destination_parent(destination)?;
-    fs::create_dir_all(parent).map_err(|error| fs_error("create", parent, &error))?;
+    create_install_parent(parent)?;
     let name = app_name(destination)?;
     let staging = new_entry_path(parent, name, "install");
     progress(InstallPhase::Installing);
-    create_staging_directory(&staging)?;
+    // mkdirat/openat pins the parent descriptor and avoids a second full-path
+    // lookup. The staging name is predictable; isolation comes from the private
+    // parent and descriptor-relative no-follow operations. A same-principal
+    // racer can still replace the name between these calls.
+    let staging_container_identity = create_staging_directory(&staging)?;
+    let remove_staging = || {
+        let _ = remove_path_if_identity(&staging, staging_container_identity);
+    };
     let staged_app = staging.join(name);
     let stage_result = run(
         Command::new("/usr/bin/ditto").arg(&source).arg(&staged_app),
         "stage FSK.app installation",
     );
     if let Err(error) = stage_result {
-        let _ = remove_path(&staging);
+        remove_staging();
         return Err(error);
     }
 
     // The bytes that get swapped into place must be the bytes we validated.
     let stage_check = require_real_directory(&staged_app).and_then(|()| validate_app(&staged_app));
     if let Err(error) = stage_check {
-        let _ = remove_path(&staging);
+        remove_staging();
         return Err(error);
     }
 
     let backup = new_entry_path(parent, name, "backup");
-    let result = replace_app(&staged_app, destination, &backup);
-    // `replace_app` consumes the staged app on success; the staging directory
-    // that contained it is always ours to remove.
-    let _ = remove_path(&staging);
+    let staged_app_identity = match path_identity(&staged_app) {
+        Ok(identity) => identity,
+        Err(error) => {
+            remove_staging();
+            return Err(error);
+        }
+    };
+    let result = replace_app_with_expected(
+        &staged_app,
+        destination,
+        &backup,
+        destination_identity,
+        StagingExpectation {
+            identity: staged_app_identity,
+            container_identity: Some(staging_container_identity),
+            validate: validate_app,
+        },
+        atomic_swap,
+    );
+    // replace_app consumes the staged app on success. On a failed race
+    // rollback it may instead contain an unexpected directory; preserve that
+    // directory rather than deleting it with our staging container.
+    clean_staging_container(
+        &staging,
+        &staged_app,
+        staging_container_identity,
+        staged_app_identity,
+    );
     result
 }
 
-fn create_staging_directory(staging: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(staging) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "refusing to reuse the existing staging path {}; it may be a stale install, file, or symlink",
-                staging.display()
-            ),
-        )),
-        Err(error) => Err(fs_error("create staging directory", staging, &error)),
+fn clean_staging_container(
+    staging: &Path,
+    staged_app: &Path,
+    container_identity: PathIdentity,
+    staged_app_identity: PathIdentity,
+) {
+    if path_identity(staging).ok() != Some(container_identity) {
+        return;
+    }
+    let staged_app_matches = match path_identity(staged_app) {
+        Ok(identity) => identity == staged_app_identity,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::read_dir(staging).is_ok_and(|mut entries| entries.next().is_none())
+        }
+        Err(_) => false,
+    };
+    if staged_app_matches {
+        let _ = remove_path_if_identity(staging, container_identity);
     }
 }
 
+fn create_install_parent(parent: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(parent)
+        .map_err(|error| fs_error("create", parent, &error))
+}
+
+fn make_default_install_parent_private(parent: &Path) -> io::Result<()> {
+    let parent = canonical_directory(parent)?;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))
+        .map_err(|error| fs_error("make the install directory private", &parent, &error))
+}
+
+fn default_install_parent_is_private(app: &Path) -> bool {
+    destination_parent(app)
+        .ok()
+        .and_then(|parent| canonical_directory(parent).ok())
+        .and_then(|parent| fs::metadata(parent).ok())
+        .is_some_and(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o022 == 0)
+}
+
+fn canonical_directory(path: &Path) -> io::Result<PathBuf> {
+    let canonical =
+        fs::canonicalize(path).map_err(|error| fs_error("canonicalize directory", path, &error))?;
+    let metadata = fs::metadata(&canonical)
+        .map_err(|error| fs_error("inspect canonical directory", &canonical, &error))?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a directory", canonical.display()),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn create_staging_directory(staging: &Path) -> io::Result<PathIdentity> {
+    let parent_path = destination_parent(staging)?;
+    let parent = fs::File::open(parent_path)
+        .map_err(|error| fs_error("open staging parent", parent_path, &error))?;
+    let parent_metadata = parent
+        .metadata()
+        .map_err(|error| fs_error("inspect staging parent", parent_path, &error))?;
+    if parent_metadata.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to stage FSK.app in non-private directory {}",
+                parent_path.display()
+            ),
+        ));
+    }
+    let name = staging
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "staging path has no name"))?;
+    let name = CString::new(name.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "staging path contains an interior NUL byte: {}",
+                staging.display()
+            ),
+        )
+    })?;
+    // SAFETY: parent owns a valid directory descriptor and name is a
+    // NUL-terminated path component for the duration of both calls.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to reuse the existing staging path {}; it may be a stale install, file, or symlink",
+                    staging.display()
+                ),
+            ));
+        }
+        return Err(fs_error("create staging directory", staging, &error));
+    }
+    // SAFETY: the same parent descriptor and name remain valid. O_NOFOLLOW and
+    // O_DIRECTORY prevent a replaced symlink or non-directory from being used.
+    let descriptor = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        let error = io::Error::last_os_error();
+        // Best effort: remove only an empty directory through the pinned parent
+        // descriptor. A replaced non-empty directory or symlink is preserved
+        // and becomes bounded residue for the normal stale cleanup.
+        // SAFETY: parent and name remain valid; AT_REMOVEDIR never recursively
+        // deletes the replaced entry.
+        unsafe {
+            libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+        }
+        return Err(error);
+    }
+    // SAFETY: openat returned a new descriptor owned by this File.
+    let directory = unsafe { fs::File::from_raw_fd(descriptor) };
+    let metadata = directory.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn validate_archive_limits(archive: &Path) -> io::Result<()> {
+    let mut command = Command::new("/usr/bin/zipinfo");
+    command.env("LC_ALL", "C").arg("-t").arg(archive);
+    let output = output_with_timeout(
+        &mut command,
+        COMMAND_TIMEOUT,
+        MAX_COMMAND_OUTPUT_BYTES,
+        "inspect FSK.app archive limits",
+    )?;
+    if !output.status.success() {
+        return Err(command_error(
+            "inspect FSK.app archive limits",
+            &output.stderr,
+        ));
+    }
+    let summary = String::from_utf8_lossy(&output.stdout);
+    let mut fields = summary.split(',');
+    let entries = fields
+        .next()
+        .and_then(|field| field.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "could not read FSK.app archive entry count",
+            )
+        })?;
+    let expanded = fields
+        .next()
+        .and_then(|field| field.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "could not read FSK.app expanded size",
+            )
+        })?;
+    if entries > MAX_RELEASE_ENTRIES || expanded > MAX_RELEASE_EXPANDED_BYTES {
+        return Err(archive_limit_error(entries, expanded));
+    }
+    Ok(())
+}
+
+fn validate_extracted_limits(root: &Path) -> io::Result<()> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut entries = 0_u64;
+    let mut expanded = 0_u64;
+    while let Some(path) = pending.pop() {
+        entries = entries
+            .checked_add(1)
+            .ok_or_else(|| archive_limit_error(entries, expanded))?;
+        if entries > MAX_RELEASE_ENTRIES {
+            return Err(archive_limit_error(entries, expanded));
+        }
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| fs_error("inspect extracted FSK.app entry", &path, &error))?;
+        if metadata.file_type().is_dir() {
+            for entry in fs::read_dir(&path)
+                .map_err(|error| fs_error("read extracted FSK.app directory", &path, &error))?
+            {
+                pending.push(entry?.path());
+            }
+        } else {
+            expanded = expanded
+                .checked_add(metadata.len())
+                .ok_or_else(|| archive_limit_error(entries, expanded))?;
+            if expanded > MAX_RELEASE_EXPANDED_BYTES {
+                return Err(archive_limit_error(entries, expanded));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn archive_limit_error(entries: u64, expanded: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "FSK.app archive exceeds extraction limits: {entries} entries and {expanded} expanded bytes (maximum {MAX_RELEASE_ENTRIES} entries and {MAX_RELEASE_EXPANDED_BYTES} bytes)"
+        ),
+    )
+}
+
 fn download_release(temporary: &Path, archive: &Path, tag: &str) -> io::Result<()> {
-    if let Some(base) = release_base_from(env::var_os("FSK_RELEASE_BASE_URL"))? {
-        return run(
+    let result = if let Some(base) = release_base_from(env::var_os("FSK_RELEASE_BASE_URL"))? {
+        run(
             curl_download(archive).arg(mirror_url(&base, tag)),
             "download FSK.app",
-        );
+        )
+    } else if let Some(token) = github_token() {
+        download_release_with_token(temporary, archive, tag, &token)
+    } else {
+        run(curl_download(archive).arg(public_release_url(tag)), "download FSK.app").map_err(
+            |error| {
+                io::Error::other(format!(
+                    "{error}. FSK.app releases must be publicly downloadable; for a private repository set GITHUB_TOKEN or FSK_RELEASE_BASE_URL"
+                ))
+            },
+        )
+    };
+    result?;
+    let size = fs::metadata(archive)
+        .map_err(|error| fs_error("inspect", archive, &error))?
+        .len();
+    if size > MAX_RELEASE_ARCHIVE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("FSK.app archive is {size} bytes (maximum {MAX_RELEASE_ARCHIVE_BYTES} bytes)"),
+        ));
     }
-    if let Some(token) = github_token() {
-        return download_release_with_token(temporary, archive, tag, &token);
-    }
-    run(curl_download(archive).arg(public_release_url(tag)), "download FSK.app").map_err(|error| {
-        io::Error::other(format!(
-            "{error}. FSK.app releases must be publicly downloadable; for a private repository set GITHUB_TOKEN or FSK_RELEASE_BASE_URL"
-        ))
-    })
+    Ok(())
 }
 
 fn release_base_from(configured: Option<std::ffi::OsString>) -> io::Result<Option<String>> {
@@ -524,6 +864,7 @@ fn mirror_url(base: &str, tag: &str) -> String {
 
 fn curl_download(archive: &Path) -> Command {
     let mut command = Command::new("/usr/bin/curl");
+    command.env("LC_ALL", "C");
     command.args([
         "--disable",
         "--proto",
@@ -543,9 +884,11 @@ fn curl_download(archive: &Path) -> Command {
         "30",
         "--max-time",
         "600",
-        "--output",
     ]);
-    command.arg(archive);
+    command
+        .arg("--max-filesize")
+        .arg(MAX_RELEASE_ARCHIVE_BYTES.to_string());
+    command.args(["--output"]).arg(archive);
     command
 }
 
@@ -582,6 +925,8 @@ fn download_release_with_token(
             "30",
             "--max-time",
             "120",
+            "--max-filesize",
+            MAX_RELEASE_METADATA_BYTES.to_string().as_str(),
             "--config",
         ])
         .arg(&config)
@@ -651,47 +996,329 @@ fn curl_token_config(temporary: &Path, token: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(test)]
 fn replace_app(staging: &Path, destination: &Path, backup: &Path) -> io::Result<()> {
-    replace_app_with(staging, destination, backup, atomic_swap)
+    let destination_identity = capture_destination_expectation(destination)?;
+    let staging_identity = path_identity(staging)?;
+    replace_app_with_expected(
+        staging,
+        destination,
+        backup,
+        destination_identity,
+        StagingExpectation::unchecked(staging_identity),
+        atomic_swap,
+    )
 }
 
+type PathIdentity = (u64, u64);
+
+fn path_identity(path: &Path) -> io::Result<PathIdentity> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn directory_identity(path: &Path) -> io::Result<PathIdentity> {
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = directory.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[derive(Clone, Copy)]
+struct StagingExpectation {
+    identity: PathIdentity,
+    container_identity: Option<PathIdentity>,
+    validate: fn(&Path) -> io::Result<()>,
+}
+
+impl StagingExpectation {
+    #[cfg(test)]
+    fn unchecked(identity: PathIdentity) -> Self {
+        Self {
+            identity,
+            container_identity: None,
+            validate: |_| Ok(()),
+        }
+    }
+
+    fn verify_identity(&self, staging: &Path) -> io::Result<()> {
+        self.verify_container(staging)?;
+        if path_identity(staging).ok() != Some(self.identity) {
+            return Err(destination_race_error(staging));
+        }
+        Ok(())
+    }
+
+    fn verify_container(&self, staging: &Path) -> io::Result<()> {
+        if let Some(identity) = self.container_identity {
+            let parent = destination_parent(staging)?;
+            if directory_identity(parent).ok() != Some(identity) {
+                return Err(destination_race_error(parent));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_validated(&self, staging: &Path) -> io::Result<()> {
+        self.verify_identity(staging)?;
+        (self.validate)(staging)?;
+        self.verify_identity(staging)
+    }
+
+    fn verify_accepted_destination(&self, staging: &Path, destination: &Path) -> io::Result<()> {
+        self.verify_container(staging)?;
+        if path_identity(destination).ok() != Some(self.identity) {
+            return Err(destination_race_error(destination));
+        }
+        (self.validate)(destination)?;
+        self.verify_container(staging)?;
+        if path_identity(destination).ok() != Some(self.identity) {
+            return Err(destination_race_error(destination));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReplacementHooks<'a> {
+    before_mutation: &'a dyn Fn(&Path, &Path),
+    after_fallback_move: &'a dyn Fn(&Path, &Path),
+    after_swap: &'a dyn Fn(&Path, &Path),
+}
+
+fn capture_destination_expectation(destination: &Path) -> io::Result<Option<PathIdentity>> {
+    if path_present(destination)? {
+        Ok(Some(path_identity(destination)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn verify_destination_expectation(
+    destination: &Path,
+    expected: Option<PathIdentity>,
+) -> io::Result<()> {
+    if capture_destination_expectation(destination)? != expected {
+        return Err(destination_race_error(destination));
+    }
+    if expected.is_some() && !is_fsk_app(destination)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to replace {} because it is not an FSK.app bundle",
+                destination.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn destination_race_error(destination: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "refusing to delete {} because it changed during installation",
+            destination.display()
+        ),
+    )
+}
+
+enum AppSwap {
+    Completed,
+    Unsupported,
+}
+
+#[cfg(test)]
 fn replace_app_with(
     staging: &Path,
     destination: &Path,
     backup: &Path,
     swap: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let destination_present = match path_present(destination) {
-        Ok(present) => present,
-        Err(error) => {
-            let _ = remove_path(staging);
+    let destination_identity = capture_destination_expectation(destination)?;
+    let staging_identity = path_identity(staging)?;
+    replace_app_with_expected(
+        staging,
+        destination,
+        backup,
+        destination_identity,
+        StagingExpectation::unchecked(staging_identity),
+        swap,
+    )
+}
+
+fn replace_app_with_expected(
+    staging: &Path,
+    destination: &Path,
+    backup: &Path,
+    destination_identity: Option<PathIdentity>,
+    staging_expectation: StagingExpectation,
+    swap: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let noop = |_: &Path, _: &Path| {};
+    replace_app_with_expected_hooks(
+        staging,
+        destination,
+        backup,
+        destination_identity,
+        staging_expectation,
+        swap,
+        ReplacementHooks {
+            before_mutation: &noop,
+            after_fallback_move: &noop,
+            after_swap: &noop,
+        },
+    )
+}
+
+fn replace_app_with_expected_hooks(
+    staging: &Path,
+    destination: &Path,
+    backup: &Path,
+    destination_identity: Option<PathIdentity>,
+    staging_expectation: StagingExpectation,
+    swap: impl Fn(&Path, &Path) -> io::Result<()>,
+    hooks: ReplacementHooks<'_>,
+) -> io::Result<()> {
+    let remove_staging = || {
+        remove_owned_path(staging, staging_expectation.identity);
+    };
+    if let Err(error) = verify_destination_expectation(destination, destination_identity) {
+        remove_staging();
+        return Err(error);
+    }
+    staging_expectation.verify_identity(staging)?;
+    let destination_present = destination_identity.is_some();
+    if destination_present {
+        let Some(identity) = destination_identity else {
+            return Err(destination_race_error(destination));
+        };
+        if let Err(error) = terminate_app_at(destination) {
+            remove_staging();
             return Err(error);
         }
-    };
-    if destination_present {
-        match swap(staging, destination) {
-            Ok(()) => {
-                // The previous app is now at `staging`; removing it is
-                // best-effort because the new app is already installed.
-                let _ = remove_path(staging);
-                let _ = remove_path(backup);
-                return Ok(());
-            }
-            Err(error) if swap_unsupported(&error) => {}
-            Err(error) => {
-                let _ = remove_path(staging);
-                return Err(fs_error("install FSK.app at", destination, &error));
-            }
+        // Process termination can take time. Revalidate both paths after it,
+        // immediately before the first mutation.
+        if let Err(error) = verify_destination_expectation(destination, destination_identity) {
+            remove_staging();
+            return Err(error);
         }
-        if let Err(error) = fs::rename(destination, backup) {
-            let _ = remove_path(staging);
+        staging_expectation.verify_validated(staging)?;
+        (hooks.before_mutation)(staging, destination);
+        staging_expectation.verify_validated(staging)?;
+        match swap_existing_app(
+            staging,
+            destination,
+            backup,
+            identity,
+            staging_expectation,
+            &swap,
+        ) {
+            Ok(AppSwap::Completed) => {
+                (hooks.after_swap)(staging, destination);
+                return accept_swapped_app(
+                    staging,
+                    destination,
+                    identity,
+                    staging_expectation,
+                    &swap,
+                );
+            }
+            Ok(AppSwap::Unsupported) => {
+                if let Err(error) =
+                    verify_destination_expectation(destination, destination_identity)
+                {
+                    remove_staging();
+                    return Err(error);
+                }
+                staging_expectation.verify_validated(staging)?;
+                (hooks.before_mutation)(staging, destination);
+                staging_expectation.verify_validated(staging)?;
+            }
+            Err(error) => return Err(error),
+        }
+        if let Err(error) = rename_exclusive(destination, backup) {
+            remove_staging();
             return Err(fs_error("move the previous FSK.app to", backup, &error));
         }
+        if path_identity(backup).ok().as_ref() != Some(&identity) {
+            // Never move an unexpected directory into the install location
+            // merely to roll back. Preserve it for inspection instead.
+            remove_staging();
+            return Err(destination_race_error(destination));
+        }
     }
-    if let Err(error) = fs::rename(staging, destination) {
-        let _ = remove_path(staging);
+    finish_fallback_install(
+        staging,
+        destination,
+        backup,
+        destination_present,
+        destination_identity,
+        staging_expectation,
+        &hooks,
+    )
+}
+
+fn finish_fallback_install(
+    staging: &Path,
+    destination: &Path,
+    backup: &Path,
+    destination_present: bool,
+    destination_identity: Option<PathIdentity>,
+    staging_expectation: StagingExpectation,
+    hooks: &ReplacementHooks<'_>,
+) -> io::Result<()> {
+    if let Err(error) = staging_expectation.verify_identity(staging) {
+        return Err(rollback_fallback_validation(
+            staging,
+            destination,
+            backup,
+            destination_present,
+            destination_identity,
+            staging_expectation,
+            error,
+        ));
+    }
+    if let Err(error) = staging_expectation.verify_validated(staging) {
+        return Err(rollback_fallback_validation(
+            staging,
+            destination,
+            backup,
+            destination_present,
+            destination_identity,
+            staging_expectation,
+            error,
+        ));
+    }
+    (hooks.before_mutation)(staging, destination);
+    if let Err(error) = staging_expectation.verify_validated(staging) {
+        return Err(rollback_fallback_validation(
+            staging,
+            destination,
+            backup,
+            destination_present,
+            destination_identity,
+            staging_expectation,
+            error,
+        ));
+    }
+    if let Err(error) = rename_exclusive(staging, destination) {
+        remove_owned_path(staging, staging_expectation.identity);
         if destination_present {
-            return match fs::rename(backup, destination) {
+            let restored = if path_identity(backup).ok().as_ref() == destination_identity.as_ref() {
+                rename_exclusive(backup, destination)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the previous FSK.app at {} changed during installation",
+                        backup.display()
+                    ),
+                ))
+            };
+            return match restored {
                 Ok(()) => Err(fs_error("install FSK.app at", destination, &error)),
                 Err(restore_error) => Err(io::Error::new(
                     restore_error.kind(),
@@ -705,10 +1332,309 @@ fn replace_app_with(
         }
         return Err(fs_error("install FSK.app at", destination, &error));
     }
+    (hooks.after_fallback_move)(staging, destination);
+    if let Err(error) = staging_expectation.verify_accepted_destination(staging, destination) {
+        if let Err(recovery_error) =
+            recover_fallback_destination(destination, backup, destination_identity)
+        {
+            let recovery_context = if destination_present {
+                format!(
+                    "the backup remains at {} for recovery or inspection",
+                    backup.display()
+                )
+            } else {
+                "there was no previous app to restore".to_owned()
+            };
+            return Err(io::Error::new(
+                recovery_error.kind(),
+                format!(
+                    "could not restore {} after its destination changed ({error}; {recovery_error}); {recovery_context}",
+                    destination.display()
+                ),
+            ));
+        }
+        return Err(destination_race_error(destination));
+    }
     // The new app is in place, so a stale backup is not an installation
-    // failure. Leave it behind rather than reporting a false error.
-    let _ = remove_path(backup);
+    // failure. Leave it behind rather than reporting a false error. Do not
+    // remove a pre-existing backup when there was no destination to replace.
+    if destination_present {
+        if let Some(identity) = destination_identity {
+            let _ = remove_path_if_identity(backup, identity);
+        }
+    }
     Ok(())
+}
+
+fn rollback_fallback_validation(
+    staging: &Path,
+    destination: &Path,
+    backup: &Path,
+    destination_present: bool,
+    destination_identity: Option<PathIdentity>,
+    staging_expectation: StagingExpectation,
+    error: io::Error,
+) -> io::Error {
+    if destination_present {
+        if let Err(restore_error) = restore_backup(backup, destination, destination_identity) {
+            return io::Error::new(
+                restore_error.kind(),
+                format!(
+                    "staging validation failed ({error}) and the previous app could not be restored from {} ({restore_error})",
+                    backup.display()
+                ),
+            );
+        }
+    }
+    remove_owned_path(staging, staging_expectation.identity);
+    error
+}
+
+fn accept_swapped_app(
+    staging: &Path,
+    destination: &Path,
+    previous_identity: PathIdentity,
+    staging_expectation: StagingExpectation,
+    swap: &impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Err(error) = staging_expectation.verify_accepted_destination(staging, destination) {
+        if path_identity(staging).ok() == Some(previous_identity)
+            && path_identity(destination).ok() == Some(staging_expectation.identity)
+        {
+            if swap(staging, destination).is_ok() {
+                remove_owned_path(staging, staging_expectation.identity);
+                return Err(error);
+            }
+            let recovery_path = preserve_previous_in_recovery(staging, destination).map_err(
+                |preserve_error| {
+                    io::Error::new(
+                        preserve_error.kind(),
+                        format!(
+                            "could not restore {} ({error}) or preserve the previous app outside install staging ({preserve_error})",
+                            destination.display()
+                        ),
+                    )
+                },
+            )?;
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "could not restore {} ({error}); the previous app was preserved at {}",
+                    destination.display(),
+                    recovery_path.display()
+                ),
+            ));
+        } else if path_identity(staging).ok() == Some(previous_identity) {
+            match restore_previous_from_staging(staging, destination, previous_identity) {
+                Ok(()) => return Err(error),
+                Err(restore_error) => {
+                    let recovery_path =
+                        preserve_previous_in_recovery(staging, destination).map_err(
+                            |preserve_error| {
+                                io::Error::new(
+                                    preserve_error.kind(),
+                                    format!(
+                                        "could not restore {} ({restore_error}) or preserve the previous app outside install staging ({preserve_error})",
+                                        destination.display()
+                                    ),
+                                )
+                            },
+                        )?;
+                    return Err(io::Error::new(
+                        restore_error.kind(),
+                        format!(
+                            "could not restore {} ({restore_error}); the previous app was preserved at {}",
+                            destination.display(),
+                            recovery_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        return Err(error);
+    }
+    let _ = remove_path_if_identity(staging, previous_identity);
+    Ok(())
+}
+
+fn restore_previous_from_staging(
+    staging: &Path,
+    destination: &Path,
+    previous_identity: PathIdentity,
+) -> io::Result<()> {
+    preserve_unexpected_destination(destination)?;
+    rename_exclusive(staging, destination)?;
+    if path_identity(destination)? != previous_identity {
+        preserve_unexpected_destination(destination)?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "restored previous app at {} changed during rollback",
+                destination.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn preserve_previous_in_recovery(staging: &Path, destination: &Path) -> io::Result<PathBuf> {
+    let parent = destination_parent(destination)?;
+    let name = app_name(destination)?;
+    let recovery = new_entry_path(parent, name, "recovery");
+    rename_exclusive(staging, &recovery).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "could not preserve the previous app at {} ({error})",
+                recovery.display()
+            ),
+        )
+    })?;
+    Ok(recovery)
+}
+
+fn restore_backup(
+    backup: &Path,
+    destination: &Path,
+    destination_identity: Option<PathIdentity>,
+) -> io::Result<()> {
+    let Some(identity) = destination_identity else {
+        return Ok(());
+    };
+    if path_identity(backup).ok().as_ref() != Some(&identity) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the previous FSK.app at {} changed during installation",
+                backup.display()
+            ),
+        ));
+    }
+    if path_present(destination)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} reappeared during rollback", destination.display()),
+        ));
+    }
+    rename_exclusive(backup, destination)
+}
+
+fn recover_fallback_destination(
+    destination: &Path,
+    backup: &Path,
+    destination_identity: Option<PathIdentity>,
+) -> io::Result<()> {
+    preserve_unexpected_destination(destination)?;
+    restore_backup(backup, destination, destination_identity)
+}
+
+fn preserve_unexpected_destination(destination: &Path) -> io::Result<Option<PathBuf>> {
+    if !path_present(destination)? {
+        return Ok(None);
+    }
+    let parent = destination_parent(destination)?;
+    let name = app_name(destination)?;
+    let preserved = new_entry_path(parent, name, "race");
+    rename_exclusive(destination, &preserved).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "could not preserve the unexpected destination at {} ({error})",
+                preserved.display()
+            ),
+        )
+    })?;
+    Ok(Some(preserved))
+}
+
+fn swap_existing_app(
+    staging: &Path,
+    destination: &Path,
+    backup: &Path,
+    destination_identity: PathIdentity,
+    staging_expectation: StagingExpectation,
+    swap: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<AppSwap> {
+    match swap(staging, destination) {
+        Ok(()) => {
+            // A successful exchange must put the old destination at staging
+            // and the exact staged app at destination. Otherwise a
+            // non-cooperating process raced us; swap back rather than
+            // recursively deleting either unexpected path.
+            if path_identity(staging).ok().as_ref() != Some(&destination_identity)
+                || path_identity(destination).ok().as_ref() != Some(&staging_expectation.identity)
+            {
+                staging_expectation.verify_container(staging)?;
+                return match swap(staging, destination) {
+                    Ok(()) => {
+                        // The second exchange should restore our original
+                        // staging directory. Verify it before removing it.
+                        remove_owned_path(staging, staging_expectation.identity);
+                        Err(destination_race_error(destination))
+                    }
+                    Err(rollback_error) => {
+                        if path_identity(staging).ok() == Some(destination_identity) {
+                            let recovery_path = preserve_previous_in_recovery(staging, destination)
+                                .map_err(|preserve_error| {
+                                    io::Error::new(
+                                        preserve_error.kind(),
+                                        format!(
+                                            "could not roll back {} ({rollback_error}) or preserve the previous app ({preserve_error})",
+                                            destination.display()
+                                        ),
+                                    )
+                                })?;
+                            return Err(io::Error::new(
+                                rollback_error.kind(),
+                                format!(
+                                    "could not roll back {} after its destination changed ({rollback_error}); the previous app was preserved at {}",
+                                    destination.display(),
+                                    recovery_path.display()
+                                ),
+                            ));
+                        }
+                        if let Err(preserve_error) = rename_exclusive(staging, backup) {
+                            return Err(io::Error::new(
+                                preserve_error.kind(),
+                                format!(
+                                    "could not roll back {} ({rollback_error}) or preserve the unexpected destination at {} ({preserve_error})",
+                                    destination.display(),
+                                    backup.display(),
+                                ),
+                            ));
+                        }
+                        Err(io::Error::new(
+                            rollback_error.kind(),
+                            format!(
+                                "could not roll back {} after its destination changed ({rollback_error}); the unexpected directory was preserved at {}",
+                                destination.display(),
+                                backup.display(),
+                            ),
+                        ))
+                    }
+                };
+            }
+            // Final validation happens before the previous app is removed.
+            Ok(AppSwap::Completed)
+        }
+        Err(error) if swap_unsupported(&error) => Ok(AppSwap::Unsupported),
+        Err(error) => {
+            remove_owned_path(staging, staging_expectation.identity);
+            Err(fs_error("install FSK.app at", destination, &error))
+        }
+    }
+}
+
+fn remove_owned_path(path: &Path, identity: PathIdentity) {
+    let _ = remove_path_if_identity(path, identity);
+}
+
+fn remove_path_if_identity(path: &Path, expected: (u64, u64)) -> bool {
+    if path_identity(path).is_ok_and(|identity| identity == expected) {
+        remove_path(path).is_ok()
+    } else {
+        false
+    }
 }
 
 /// Atomically exchange two paths using `renamex_np(RENAME_SWAP)`.
@@ -718,6 +1644,24 @@ fn atomic_swap(first: &Path, second: &Path) -> io::Result<()> {
     // SAFETY: both pointers are valid, NUL-terminated C strings that outlive
     // the call. `renamex_np` does not retain them after returning.
     let result = unsafe { libc::renamex_np(first.as_ptr(), second.as_ptr(), libc::RENAME_SWAP) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Move a path only when the destination does not already exist.
+///
+/// Unlike `fs::rename`, this cannot silently replace an empty directory that
+/// appeared after the installer checked the destination.
+fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
+    let source = path_c_string(source)?;
+    let destination = path_c_string(destination)?;
+    // SAFETY: both pointers are valid, NUL-terminated C strings that outlive
+    // the call. `renamex_np` does not retain them after returning.
+    let result =
+        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
     if result == 0 {
         Ok(())
     } else {
@@ -757,25 +1701,52 @@ fn recover_interrupted_install_with(
     // the global mutex and the parent-directory lock held by callers, so
     // remove it best-effort.
     let _ = cleanup_stale_entries(parent, name, "install");
+    let _ = cleanup_stale_entries(parent, name, "race");
 
     if !path_present(destination)? {
-        if let Some(backup) = newest_entry(parent, name, "backup")? {
-            if validate(&backup).is_ok() {
-                fs::rename(&backup, destination).map_err(|error| {
-                    fs_error("restore the interrupted FSK.app from", &backup, &error)
-                })?;
-            } else {
-                // Restoring an unverified bundle would install arbitrary
-                // bytes. Keep it for manual inspection while it is young, but
-                // still remove stale entries so the same corrupt backup is not
-                // re-selected on every run.
-                let _ = cleanup_stale_entries(parent, name, "backup");
-                return Ok(());
+        // A corrupt newest backup must not hide an older recoverable app.
+        // Invalid backups remain available for manual inspection while young.
+        // Dedicated rollback recoveries never expire and take priority. They
+        // remain untouched while the destination is occupied.
+        let recoveries = newest_entries(parent, name, "recovery")?;
+        let backups = newest_entries(parent, name, "backup")?;
+        for (_, backup) in recoveries.into_iter().chain(backups) {
+            let backup_identity = match path_identity(&backup) {
+                Ok(identity) => identity,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if validate(&backup).is_err() {
+                continue;
             }
+            if path_identity(&backup).ok() != Some(backup_identity) {
+                continue;
+            }
+            if path_present(destination)? {
+                return Err(destination_race_error(destination));
+            }
+            if path_identity(&backup).ok() != Some(backup_identity) {
+                continue;
+            }
+            rename_exclusive(&backup, destination).map_err(|error| {
+                fs_error("restore the interrupted FSK.app from", &backup, &error)
+            })?;
+            if path_identity(destination)? != backup_identity {
+                preserve_unexpected_destination(destination)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "restored FSK.app at {} changed during recovery",
+                        destination.display()
+                    ),
+                ));
+            }
+            break;
         }
     }
 
     let _ = cleanup_stale_entries(parent, name, "backup");
+    let _ = cleanup_stale_entries(parent, name, "race");
     Ok(())
 }
 
@@ -784,14 +1755,14 @@ fn recover_interrupted_install_with(
 /// The version is deliberately not checked: an older but valid release may be
 /// the best thing to restore after an interrupted upgrade.
 fn validate_restored_app(app: &Path) -> io::Result<()> {
-    run(
+    run_with_timeout(
         Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict"])
             .arg(app),
         "verify restored FSK.app signature",
     )?;
     check_signing_identity(app)?;
-    run(
+    run_with_timeout(
         Command::new("/usr/sbin/spctl")
             .args(["--assess", "--type", "execute"])
             .arg(app),
@@ -849,14 +1820,14 @@ fn remove_matching_entries(parent: &Path, name: &str, kind: &str) -> io::Result<
     Ok(())
 }
 
-fn newest_entry(parent: &Path, name: &str, kind: &str) -> io::Result<Option<PathBuf>> {
+fn newest_entries(parent: &Path, name: &str, kind: &str) -> io::Result<Vec<(SystemTime, PathBuf)>> {
     let prefix = entry_prefix(name, kind);
     let entries = match fs::read_dir(parent) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(fs_error("read", parent, &error)),
     };
-    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    let mut matching = Vec::new();
     for entry in entries {
         let Ok(entry) = entry else { continue };
         let file_name = entry.file_name();
@@ -873,19 +1844,32 @@ fn newest_entry(parent: &Path, name: &str, kind: &str) -> io::Result<Option<Path
         if !(metadata.file_type().is_dir() || metadata.file_type().is_symlink()) {
             continue;
         }
-        let created = entry_time(file_name, &prefix, &metadata);
-        if newest.as_ref().is_none_or(|(time, _)| created > *time) {
-            newest = Some((created, path));
-        }
+        matching.push((entry_time(file_name, &prefix, &metadata), path));
     }
-    Ok(newest.map(|(_, path)| path))
+    matching.sort_by(|(left_time, left_path), (right_time, right_path)| {
+        right_time
+            .cmp(left_time)
+            .then_with(|| right_path.cmp(left_path))
+    });
+    Ok(matching)
+}
+
+#[cfg(test)]
+fn newest_entry(parent: &Path, name: &str, kind: &str) -> io::Result<Option<PathBuf>> {
+    Ok(newest_entries(parent, name, kind)?
+        .into_iter()
+        .next()
+        .map(|(_, path)| path))
 }
 
 fn entry_prefix(name: &str, kind: &str) -> String {
     format!(".{name}.{kind}-")
 }
 
-/// Build a unique staging or backup name that records its creation time.
+/// Build a unique install-entry name that records its creation time.
+///
+/// Names are predictable timestamps and counters, not a security boundary.
+/// Isolation comes from the private parent and descriptor-relative operations.
 ///
 /// The timestamp is part of the name because renaming a directory does not
 /// update its mtime: a backup of an app installed months ago would otherwise
@@ -957,14 +1941,14 @@ fn validate_app(app: &Path) -> io::Result<()> {
             "FSK.app bundle identifier does not match the Rust SDK",
         ));
     }
-    run(
+    run_with_timeout(
         Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict"])
             .arg(app),
         "verify FSK.app signature",
     )?;
     check_signing_identity(app)?;
-    run(
+    run_with_timeout(
         Command::new("/usr/sbin/spctl")
             .args(["--assess", "--type", "execute"])
             .arg(app),
@@ -973,11 +1957,15 @@ fn validate_app(app: &Path) -> io::Result<()> {
 }
 
 fn check_signing_identity(app: &Path) -> io::Result<()> {
-    let output = Command::new("/usr/bin/codesign")
-        .args(["--display", "--verbose=4"])
-        .arg(app)
-        .output()
-        .map_err(|error| fs_error("read FSK.app signing identity from", app, &error))?;
+    let mut command = Command::new("/usr/bin/codesign");
+    command.args(["--display", "--verbose=4"]).arg(app);
+    let output = output_with_timeout(
+        &mut command,
+        COMMAND_TIMEOUT,
+        MAX_COMMAND_OUTPUT_BYTES,
+        "read FSK.app signing identity",
+    )
+    .map_err(|error| fs_error("read FSK.app signing identity from", app, &error))?;
     if !output.status.success() {
         return Err(command_error(
             "read FSK.app signing identity",
@@ -1055,6 +2043,7 @@ fn uninstall_app_at(app: &Path) -> io::Result<bool> {
         fs::remove_file(&app).map_err(|error| fs_error("remove", &app, &error))?;
         return Ok(true);
     }
+    let app_identity = path_identity(&app)?;
     if !is_fsk_app(&app)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1079,6 +2068,16 @@ fn uninstall_app_at(app: &Path) -> io::Result<bool> {
             ),
         ));
     }
+    terminate_app_at(&app)?;
+    if path_identity(&app)? != app_identity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing to remove {} because it changed during uninstall",
+                app.display()
+            ),
+        ));
+    }
     fs::remove_dir_all(&app).map_err(|error| fs_error("remove", &app, &error))?;
     Ok(true)
 }
@@ -1092,29 +2091,157 @@ fn uninstall_app_at(app: &Path) -> io::Result<bool> {
 /// the legacy destination are cleaned up as well.
 fn remove_legacy_install() -> bool {
     let app = Path::new(LEGACY_APP_PATH);
-    terminate_legacy_app();
     let removed = uninstall_app_at(app).unwrap_or(false);
     if let (Some(parent), Some(name)) =
         (app.parent(), app.file_name().and_then(|name| name.to_str()))
     {
         let _ = cleanup_stale_entries(parent, name, "install");
+        let _ = cleanup_stale_entries(parent, name, "race");
         let _ = remove_matching_entries(parent, name, "backup");
+        if removed {
+            let _ = remove_matching_entries(parent, name, "recovery");
+        }
     }
     removed
 }
 
-/// Stops a running legacy app before its bundle is removed.
-///
-/// macOS keeps an unlinked executable running, so a stale `/Applications` copy
-/// would otherwise survive the upgrade as a second menu bar item that can never
-/// be launched again. The pattern is anchored to the legacy bundle path so the
-/// per-user copy that is being installed is never matched.
-fn terminate_legacy_app() {
-    // `/Applications/FSK\.app/` is a regular expression: the dot is escaped.
-    let _ = Command::new("/usr/bin/pkill")
-        .arg("-f")
-        .arg(r"^/Applications/FSK\.app/")
-        .status();
+/// Stop processes executing from this exact bundle before replacing or
+/// removing it. macOS otherwise leaves an unlinked executable running, and
+/// `open` may reactivate that stale process after an upgrade.
+fn terminate_app_at(app: &Path) -> io::Result<()> {
+    let app_root = canonical_app_root(app)?;
+    signal_bundle_processes(&app_root, libc::SIGTERM)?;
+    for _ in 0..20 {
+        if processes_executing_in(&app_root)?.is_empty() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    signal_bundle_processes(&app_root, libc::SIGKILL)?;
+    for _ in 0..20 {
+        if processes_executing_in(&app_root)?.is_empty() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(io::Error::other(format!(
+        "processes executing from {} did not stop; refusing to replace or remove the running bundle",
+        app.display()
+    )))
+}
+
+fn signal_bundle_processes(app: &Path, signal: i32) -> io::Result<()> {
+    for pid in processes_executing_in(app)? {
+        // Re-check the executable immediately before signaling. Matching the
+        // command line alone would also kill editors and shells that merely
+        // mention the bundle path as an argument.
+        if !process_executes_in(pid, app) {
+            continue;
+        }
+        // SAFETY: pid is a positive process ID returned by proc_listallpids and
+        // rechecked with proc_pidpath. ESRCH means the process already exited.
+        if unsafe { libc::kill(pid, signal) } == 0 {
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "could not stop process {pid} executing from {}: {error}",
+                    app.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn processes_executing_in(app: &Path) -> io::Result<Vec<i32>> {
+    let mut capacity = 256_usize;
+    loop {
+        let bytes = capacity
+            .checked_mul(size_of::<i32>())
+            .and_then(|bytes| i32::try_from(bytes).ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "process list is too large to inspect safely",
+                )
+            })?;
+        let mut pids = vec![0_i32; capacity];
+        // SAFETY: the writable buffer remains valid for the call, and its
+        // byte length is passed explicitly. proc_listallpids writes at most
+        // that many bytes and returns the number of process IDs written.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(0) {
+                return Err(io::Error::other(
+                    "could not enumerate processes: proc_listallpids failed",
+                ));
+            }
+            return Err(error);
+        }
+        let count = usize::try_from(count).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "process list contains an invalid process count",
+            )
+        })?;
+        if count == 0 {
+            return Err(io::Error::other(
+                "could not enumerate processes: proc_listallpids returned no processes",
+            ));
+        }
+        if count >= capacity {
+            capacity = capacity.checked_mul(2).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "process list is too large to inspect safely",
+                )
+            })?;
+            continue;
+        }
+        return Ok(pids[..count]
+            .iter()
+            .copied()
+            .filter(|pid| *pid > 1 && process_executes_in(*pid, app))
+            .collect());
+    }
+}
+
+fn process_executes_in(pid: i32, app: &Path) -> bool {
+    process_executable_path(pid).is_some_and(|path| path.starts_with(app))
+}
+
+/// Build the path reported by `proc_pidpath` without following a final app
+/// symlink. Destructive operations may remove that link, never its target.
+fn canonical_app_root(app: &Path) -> io::Result<PathBuf> {
+    let app = normalize_app_path(app)?;
+    let parent = canonical_directory(destination_parent(&app)?)?;
+    let name = app
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "FSK.app has no name"))?;
+    Ok(parent.join(name))
+}
+
+fn process_executable_path(pid: i32) -> Option<PathBuf> {
+    let mut buffer = [0_u8; libc::MAXPATHLEN as usize];
+    let buffer_size = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: pid is a positive process ID and the writable buffer remains
+    // valid for the duration of the call. proc_pidpath always NUL-terminates a
+    // successful result within the supplied buffer.
+    let length = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer_size) };
+    if length <= 0 {
+        return None;
+    }
+    let length = usize::try_from(length).ok()?;
+    if length >= buffer.len() {
+        return None;
+    }
+    let path = OsStr::from_bytes(&buffer[..length - 1]);
+    Some(PathBuf::from(path))
 }
 
 fn remove_path(path: &Path) -> io::Result<bool> {
@@ -1147,10 +2274,16 @@ fn app_bundle_identifier(app: &Path) -> io::Result<Option<String>> {
 }
 
 fn plist_string(app: &Path, key: &str) -> io::Result<Option<String>> {
-    let output = Command::new("/usr/bin/plutil")
+    let mut command = Command::new("/usr/bin/plutil");
+    command
         .args(["-extract", key, "raw", "-o", "-"])
-        .arg(app.join("Contents/Info.plist"))
-        .output()?;
+        .arg(app.join("Contents/Info.plist"));
+    let output = output_with_timeout(
+        &mut command,
+        COMMAND_TIMEOUT,
+        MAX_COMMAND_OUTPUT_BYTES,
+        "read FSK.app Info.plist",
+    )?;
     if !output.status.success() {
         return Err(command_error("read FSK.app Info.plist", &output.stderr));
     }
@@ -1162,10 +2295,14 @@ fn plist_string(app: &Path, key: &str) -> io::Result<Option<String>> {
 /// Parse a plist through `plutil`'s JSON conversion so a missing optional key
 /// can be distinguished from an unreadable or malformed bundle.
 fn plist_json(path: &Path) -> io::Result<serde_json::Value> {
-    let output = Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-"])
-        .arg(path)
-        .output()?;
+    let mut command = Command::new("/usr/bin/plutil");
+    command.args(["-convert", "json", "-o", "-"]).arg(path);
+    let output = output_with_timeout(
+        &mut command,
+        COMMAND_TIMEOUT,
+        MAX_COMMAND_OUTPUT_BYTES,
+        "read FSK.app Info.plist",
+    )?;
     if !output.status.success() {
         return Err(command_error("read FSK.app Info.plist", &output.stderr));
     }
@@ -1214,8 +2351,8 @@ fn temporary_directory() -> io::Result<PathBuf> {
 /// An exclusive advisory lock held for the duration of an install or uninstall.
 ///
 /// The destination's parent directory is locked rather than a lock file beside
-/// the app: no lock file is created, so a read-only parent such as
-/// `/Applications` is enough, and dropping the guard releases the kernel lock.
+/// the app: no lock file is created, so a private parent is enough, and dropping
+/// the guard releases the kernel lock.
 /// The lock serializes cooperating processes that mutate the same directory.
 struct AppLock {
     directory: fs::File,
@@ -1254,8 +2391,140 @@ impl Drop for AppLock {
     }
 }
 
+fn output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+    operation: &str,
+) -> io::Result<std::process::Output> {
+    command.process_group(0);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    if let Err(error) = set_nonblocking(&stdout).and_then(|()| set_nonblocking(&stderr)) {
+        stop_process_group(&mut child);
+        return Err(error);
+    }
+    let deadline = Instant::now() + timeout;
+    let result = (|| -> io::Result<std::process::Output> {
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+        let mut stdout_eof = false;
+        let mut stderr_eof = false;
+        let mut status = None;
+        loop {
+            if status.is_none() {
+                status = child.try_wait()?;
+            }
+            if !stdout_eof {
+                stdout_eof =
+                    read_available(&mut stdout, &mut stdout_bytes, max_output_bytes, operation)?;
+            }
+            if !stderr_eof {
+                stderr_eof =
+                    read_available(&mut stderr, &mut stderr_bytes, max_output_bytes, operation)?;
+            }
+            if stdout_eof && stderr_eof {
+                if let Some(status) = status {
+                    return Ok(std::process::Output {
+                        status,
+                        stdout: stdout_bytes,
+                        stderr: stderr_bytes,
+                    });
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{operation} did not finish within {timeout:?}"),
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    })();
+    if result.is_err() {
+        stop_process_group(&mut child);
+    }
+    result
+}
+
+fn set_nonblocking(file: &impl AsRawFd) -> io::Result<()> {
+    let descriptor = file.as_raw_fd();
+    // SAFETY: file owns a valid descriptor for the duration of both calls.
+    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the same valid descriptor is used to set its nonblocking flag.
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn read_available(
+    file: &mut impl Read,
+    output: &mut Vec<u8>,
+    max_output_bytes: usize,
+    operation: &str,
+) -> io::Result<bool> {
+    let mut buffer = [0_u8; 4096];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(true),
+            Ok(count) => {
+                if output.len().saturating_add(count) > max_output_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{operation} output is too large"),
+                    ));
+                }
+                output.extend_from_slice(&buffer[..count]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn stop_process_group(child: &mut std::process::Child) {
+    if let Ok(group) = i32::try_from(child.id()) {
+        // SAFETY: process_group(0) made the child its process group leader, so
+        // its positive PID also identifies the group. A negative PID signals
+        // that group, including descendants holding pipes open.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    // A sandbox may deny signals. Never turn cleanup into another unbounded
+    // wait; production callers still get the original timeout/error.
+    for _ in 0..100 {
+        if child.try_wait().is_ok_and(|status| status.is_some()) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn run(command: &mut Command, operation: &str) -> io::Result<()> {
     let output = command.output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error(operation, &output.stderr))
+    }
+}
+
+fn run_with_timeout(command: &mut Command, operation: &str) -> io::Result<()> {
+    let output = output_with_timeout(
+        command,
+        COMMAND_TIMEOUT,
+        MAX_COMMAND_OUTPUT_BYTES,
+        operation,
+    )?;
     if output.status.success() {
         Ok(())
     } else {
@@ -1273,10 +2542,6 @@ fn fs_error(operation: &str, path: &Path, error: &io::Error) -> io::Error {
         error.kind(),
         format!("could not {operation} {}: {error}", path.display()),
     )
-}
-
-fn app_path() -> io::Result<PathBuf> {
-    app_path_from(env::var_os("FSK_APP_PATH"), env::var_os("HOME"))
 }
 
 fn app_path_from(
@@ -1652,6 +2917,57 @@ TeamIdentifier=68994Z5PT3
     }
 
     #[test]
+    fn default_execution_policy_rejects_unsigned_apps_and_writable_parents() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = app_fixture(directory.path());
+
+        assert!(app_is_safe_to_execute(&app, true));
+        assert!(!app_is_safe_to_execute(&app, false));
+        assert!(default_install_parent_is_private(&app));
+
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!default_install_parent_is_private(&app));
+    }
+
+    #[test]
+    fn an_existing_default_install_parent_is_made_private() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("dev.specta.fsk");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+
+        make_default_install_parent_private(&parent).unwrap();
+
+        assert_eq!(
+            fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_default_install_parent_uses_its_canonical_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let link = directory.path().join("linked");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&target, &link).unwrap();
+        let app = app_fixture(&link);
+
+        assert!(!default_install_parent_is_private(&app));
+        make_default_install_parent_private(&link).unwrap();
+
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(default_install_parent_is_private(&app));
+    }
+
+    #[test]
     fn uninstall_is_idempotent() {
         let directory = tempfile::tempdir().unwrap();
         let app = app_fixture(directory.path());
@@ -1670,13 +2986,17 @@ TeamIdentifier=68994Z5PT3
         fs::create_dir(&young).unwrap();
         let legacy = parent.join(".FSK.app.backup-legacy");
         fs::create_dir(&legacy).unwrap();
+        let recovery = new_entry_path(parent, "FSK.app", "recovery");
+        fs::create_dir(&recovery).unwrap();
         let unrelated = parent.join("Safari.app");
         fs::create_dir(&unrelated).unwrap();
 
         remove_matching_entries(parent, "FSK.app", "backup").unwrap();
+        remove_matching_entries(parent, "FSK.app", "recovery").unwrap();
 
         assert!(!young.exists());
         assert!(!legacy.exists());
+        assert!(!recovery.exists());
         assert!(unrelated.exists());
     }
 
@@ -1760,10 +3080,9 @@ TeamIdentifier=68994Z5PT3
     #[test]
     fn replacement_swaps_in_new_content_and_removes_staging() {
         let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("FSK.app");
+        let destination = app_fixture(directory.path());
         let staging = directory.path().join(".FSK.app.install-test");
         let backup = directory.path().join(".FSK.app.backup-test");
-        fs::create_dir(&destination).unwrap();
         fs::write(destination.join("marker"), b"old app").unwrap();
         fs::create_dir(&staging).unwrap();
         fs::write(staging.join("marker"), b"new app").unwrap();
@@ -1794,10 +3113,9 @@ TeamIdentifier=68994Z5PT3
     #[test]
     fn replacement_falls_back_when_swap_is_unsupported() {
         let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("FSK.app");
+        let destination = app_fixture(directory.path());
         let staging = directory.path().join(".FSK.app.install-test");
         let backup = directory.path().join(".FSK.app.backup-test");
-        fs::create_dir(&destination).unwrap();
         fs::write(destination.join("marker"), b"old app").unwrap();
         fs::create_dir(&staging).unwrap();
         fs::write(staging.join("marker"), b"new app").unwrap();
@@ -1813,12 +3131,53 @@ TeamIdentifier=68994Z5PT3
     }
 
     #[test]
+    fn fallback_replacement_never_overwrites_an_existing_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = app_fixture(directory.path());
+        let staging = directory.path().join("staged.app");
+        let backup = directory.path().join("backup");
+        fs::write(destination.join("marker"), b"old app").unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("marker"), b"new app").unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("marker"), b"unrelated backup").unwrap();
+
+        assert!(
+            replace_app_with(&staging, &destination, &backup, |_, _| {
+                Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+            })
+            .is_err()
+        );
+
+        assert_eq!(fs::read(destination.join("marker")).unwrap(), b"old app");
+        assert_eq!(
+            fs::read(backup.join("marker")).unwrap(),
+            b"unrelated backup"
+        );
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn exclusive_rename_refuses_to_replace_an_empty_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let destination = directory.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("marker"), b"new app").unwrap();
+        fs::create_dir(&destination).unwrap();
+
+        assert!(rename_exclusive(&source, &destination).is_err());
+
+        assert_eq!(fs::read(source.join("marker")).unwrap(), b"new app");
+        assert!(fs::read_dir(destination).unwrap().next().is_none());
+    }
+
+    #[test]
     fn failed_fallback_rename_restores_the_previous_app() {
         let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("FSK.app");
+        let destination = app_fixture(directory.path());
         let staging = directory.path().join("missing-staging");
         let backup = directory.path().join(".FSK.app.backup-test");
-        fs::create_dir(&destination).unwrap();
         fs::write(destination.join("marker"), b"previous app").unwrap();
 
         assert!(
@@ -1837,6 +3196,7 @@ TeamIdentifier=68994Z5PT3
     #[test]
     fn staging_directory_is_created_exclusively() {
         let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let staging = directory.path().join(".FSK.app.install-test");
         fs::write(&staging, b"pre-existing file").unwrap();
 
@@ -1851,6 +3211,7 @@ TeamIdentifier=68994Z5PT3
         use std::os::unix::fs::symlink;
 
         let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let target = directory.path().join("target");
         let staging = directory.path().join(".FSK.app.install-test");
         fs::create_dir(&target).unwrap();
@@ -1865,11 +3226,27 @@ TeamIdentifier=68994Z5PT3
     #[test]
     fn staging_directory_is_private() {
         let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let staging = directory.path().join(".FSK.app.install-test");
 
         create_staging_directory(&staging).unwrap();
 
         assert_eq!(fs::metadata(&staging).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_directory_refuses_a_non_private_parent() {
+        let directory = tempfile::tempdir().unwrap();
+        let staging = directory.path().join("staging");
+
+        for mode in [0o777, 0o755] {
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let error = create_staging_directory(&staging).unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!staging.exists());
+        }
     }
 
     #[test]
@@ -1980,6 +3357,30 @@ TeamIdentifier=68994Z5PT3
             .unwrap();
 
         cleanup_stale_entries(parent, "FSK.app", "install").unwrap();
+
+        assert!(!old.exists());
+        assert!(young.exists());
+    }
+
+    #[test]
+    fn stale_race_entries_are_removed_after_the_retention_period() {
+        use std::fs::FileTimes;
+
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path();
+        let old = parent.join(".FSK.app.race-old");
+        let young = parent.join(".FSK.app.race-young");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&young).unwrap();
+        fs::File::open(&old)
+            .unwrap()
+            .set_times(
+                FileTimes::new()
+                    .set_modified(SystemTime::now() - Duration::from_secs(48 * 60 * 60)),
+            )
+            .unwrap();
+
+        cleanup_stale_entries(parent, "FSK.app", "race").unwrap();
 
         assert!(!old.exists());
         assert!(young.exists());
@@ -2279,3 +3680,7 @@ TeamIdentifier=68994Z5PT3
         assert!(!app.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "authorization_audit_tests.rs"]
+mod audit_tests;
