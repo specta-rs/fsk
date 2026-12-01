@@ -165,7 +165,7 @@ impl MountSession {
         if options.kernel_permissions {
             config.mount_options.push(MountOption::DefaultPermissions);
         }
-        let session = fuser::spawn_mount2(adapter, mount_path, &config)?;
+        let session = fuser::spawn_mount(adapter, mount_path, &config)?;
         Ok(Self {
             mount_path: mount_path.to_owned(),
             session: Some(session),

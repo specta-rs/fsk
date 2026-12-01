@@ -85,5 +85,5 @@ debug view, and those want different answers.
 | [specta-rs/fsk](https://github.com/specta-rs/fsk)  | Source, issues and releases                                      |
 | [Examples](guide/examples.md)                         | Four complete backends: memory, network, GitHub and Google Drive |
 
-`fsk` requires Rust 1.85 or later and is MIT licensed. Mounting also requires the platform
+`fsk` requires Rust 1.95 or later and is MIT licensed. Mounting also requires the platform
 component listed above; see [Platform setup](guide/platform-setup.md).

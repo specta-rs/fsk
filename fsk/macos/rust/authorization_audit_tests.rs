@@ -192,7 +192,7 @@ fn audit_age_recovery_name(recovery: &Path) -> PathBuf {
         .map(|(_, suffix)| suffix)
         .expect("recovery name should contain a timestamp");
     let old_timestamp = SystemTime::now()
-        .checked_sub(Duration::from_secs(48 * 60 * 60))
+        .checked_sub(Duration::from_hours(48))
         .unwrap()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -488,9 +488,7 @@ fn audit_failed_swap_back_preserves_a_non_expiring_recovery_path() {
 
     fs::File::open(&recovery)
         .unwrap()
-        .set_times(
-            FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(48 * 60 * 60)),
-        )
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_hours(48)))
         .unwrap();
     for kind in ["install", "backup", "race"] {
         cleanup_stale_entries(directory.path(), "FSK.app", kind).unwrap();

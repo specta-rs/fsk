@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The minimum supported Rust version is now 1.95, up from 1.85.
 - macOS `MountSession::unmount` now borrows the session immutably. A failed
   `diskutil` attempt leaves the mount and IPC service running so the same
   session binding can retry; dropping the session still attempts unmount and
