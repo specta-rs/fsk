@@ -503,18 +503,47 @@ impl GoogleDrive {
     }
 
     fn get_file(&self, id: &str) -> io::Result<DriveFile> {
-        self.request(&format!("{}/files/{id}", self.api_url))
-            .query(&[
-                (
-                    "fields",
-                    "id,name,mimeType,parents,size,version,capabilities(canModifyContent,canDownload),shortcutDetails(targetId)",
-                ),
-                ("supportsAllDrives", "true"),
-            ])
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .and_then(reqwest::blocking::Response::json)
-            .map_err(io::Error::other)
+        let params = [
+            (
+                "fields",
+                "id,name,mimeType,parents,size,version,capabilities(canModifyContent,canDownload),shortcutDetails(targetId)",
+            ),
+            ("supportsAllDrives", "true"),
+        ];
+        let mut last_error: Option<io::Error> = None;
+        for attempt in 0..=3usize {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    250u64 * (1u64 << (attempt - 1).min(3)),
+                ));
+            }
+            let response = match self
+                .request(&format!("{}/files/{id}", self.api_url))
+                .query(&params)
+                .send()
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    last_error = Some(io::Error::other(error));
+                    continue;
+                }
+            };
+            let status = response.status();
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                last_error = Some(io::Error::other(format!(
+                    "Google Drive returned HTTP {status}"
+                )));
+                continue;
+            }
+            match response.error_for_status() {
+                Ok(response) => match response.json::<DriveFile>() {
+                    Ok(file) => return Ok(file),
+                    Err(error) => return Err(io::Error::other(error)),
+                },
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("Google Drive request failed")))
     }
 
     fn list_files(
@@ -546,13 +575,46 @@ impl GoogleDrive {
             if let Some(value) = &page_token {
                 params.push(("pageToken", value.clone()));
             }
-            let page: FilePage = self
-                .request(&format!("{}/files", self.api_url))
-                .query(&params)
-                .send()
-                .and_then(reqwest::blocking::Response::error_for_status)
-                .and_then(reqwest::blocking::Response::json)
-                .map_err(io::Error::other)?;
+            let mut page_result: Option<FilePage> = None;
+            let mut last_error: Option<io::Error> = None;
+            for attempt in 0..=3usize {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        250u64 * (1u64 << (attempt - 1).min(3)),
+                    ));
+                }
+                let response = match self
+                    .request(&format!("{}/files", self.api_url))
+                    .query(&params)
+                    .send()
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        last_error = Some(io::Error::other(error));
+                        continue;
+                    }
+                };
+                let status = response.status();
+                if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    last_error = Some(io::Error::other(format!(
+                        "Google Drive returned HTTP {status}"
+                    )));
+                    continue;
+                }
+                match response.error_for_status() {
+                    Ok(response) => match response.json::<FilePage>() {
+                        Ok(page) => {
+                            page_result = Some(page);
+                            break;
+                        }
+                        Err(error) => return Err(io::Error::other(error)),
+                    },
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+            let page = page_result.ok_or_else(|| {
+                last_error.unwrap_or_else(|| io::Error::other("Google Drive request failed"))
+            })?;
             output.extend(page.files);
             page_token = page.next_page_token;
             if page_token.is_none() {
@@ -573,13 +635,46 @@ impl GoogleDrive {
             if let Some(value) = &page_token {
                 params.push(("pageToken", value.clone()));
             }
-            let page: DrivePage = self
-                .request(&format!("{}/drives", self.api_url))
-                .query(&params)
-                .send()
-                .and_then(reqwest::blocking::Response::error_for_status)
-                .and_then(reqwest::blocking::Response::json)
-                .map_err(io::Error::other)?;
+            let mut page_result: Option<DrivePage> = None;
+            let mut last_error: Option<io::Error> = None;
+            for attempt in 0..=3usize {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        250u64 * (1u64 << (attempt - 1).min(3)),
+                    ));
+                }
+                let response = match self
+                    .request(&format!("{}/drives", self.api_url))
+                    .query(&params)
+                    .send()
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        last_error = Some(io::Error::other(error));
+                        continue;
+                    }
+                };
+                let status = response.status();
+                if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    last_error = Some(io::Error::other(format!(
+                        "Google Drive returned HTTP {status}"
+                    )));
+                    continue;
+                }
+                match response.error_for_status() {
+                    Ok(response) => match response.json::<DrivePage>() {
+                        Ok(page) => {
+                            page_result = Some(page);
+                            break;
+                        }
+                        Err(error) => return Err(io::Error::other(error)),
+                    },
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+            let page = page_result.ok_or_else(|| {
+                last_error.unwrap_or_else(|| io::Error::other("Google Drive request failed"))
+            })?;
             output.extend(page.drives);
             page_token = page.next_page_token;
             if page_token.is_none() {
